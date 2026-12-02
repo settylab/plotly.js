@@ -309,7 +309,7 @@ var exports = module.exports = function plot(gd, subplot, cdata) {
     if(isSelectMode) {
         // create scatter instance by cloning scatter2d
         if(!scene.select2d) {
-            scene.select2d = createScatter(fullLayout._glcanvas.data()[1].regl);
+            scene.select2d = createScatter(fullLayout._glcanvas.data()[1].regl || fullLayout._glcanvas.data()[0].regl);
         }
 
         // use unselected styles on 'context' canvas

@@ -28,7 +28,7 @@ module.exports = function prepareRegl(gd, extensions, reglPrecompiled) {
             return;
         }
         // only parcoords needs pick layer
-        if(d.pick && !fullLayout._has('parcoords')) return;
+        if((d.pick && !fullLayout._has('parcoords')) || d.key === 'focusLayer') return;
 
         try {
             d.regl = createRegl({
