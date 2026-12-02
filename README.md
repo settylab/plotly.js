@@ -1,3 +1,13 @@
+> ### AnnZarro fork
+>
+> This branch (`annzarro/v2.35.3`) is plotly.js v2.35.3 plus a few commits for [AnnZarro](https://github.com/settylab/annzarro), a viewer for very large single-cell datasets. Main differences:
+>
+> - Equal-aspect pan and zoom no longer recalculates every regl trace when all axis ranges in the constraint group are fixed.
+> - A 2D graph makes one WebGL context instead of two (no focus-layer context), because Safari counts released contexts until garbage collection.
+> - AnnZarro builds a strict (no `eval` or `Function`), partial bundle of the trace types it draws.
+>
+> Every change, with its reason and upstream status: [ANNZARRO_CHANGES.md](ANNZARRO_CHANGES.md).
+
 <a href="https://plotly.com/javascript/"><img src="https://images.plot.ly/logo/plotlyjs-logo@2x.png" height="70"></a>
 
 [![npm version](https://badge.fury.io/js/plotly.js.svg)](https://badge.fury.io/js/plotly.js)
