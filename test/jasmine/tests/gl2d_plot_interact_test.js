@@ -622,6 +622,62 @@ describe('Test gl2d plot interactions:', function() {
         .then(done, done.fail);
     });
 
+    it('@gl keeps axis constraints on zoom and pan without a recalc', function(done) {
+        var centerX;
+        var centerY;
+        var calcdata;
+
+        function assertScale(msg) {
+            var xa = gd._fullLayout.xaxis;
+            var ya = gd._fullLayout.yaxis;
+            // px per unit: y is scaleratio 2 times x
+            expect(-ya._m).toBeCloseTo(2 * xa._m, 6, msg);
+            expect(gd.calcdata).toBe(calcdata, 'no recalc - ' + msg);
+        }
+
+        Plotly.newPlot(gd, [{
+            type: 'scattergl', x: [1, 15], y: [1, 15]
+        }], {
+            width: 400,
+            height: 400,
+            margin: {t: 100, b: 100, l: 100, r: 100},
+            xaxis: {range: [-8, 24]},
+            yaxis: {range: [0, 16], scaleanchor: 'x', scaleratio: 2}
+        })
+        .then(function() {
+            var bBox = gd.getBoundingClientRect();
+            centerX = bBox.left + 200;
+            centerY = bBox.top + 200;
+            calcdata = gd.calcdata;
+
+            return mouseTo([centerX, centerY], [centerX - 1, centerY - 50]);
+        })
+        .then(function() {
+            expect(gd.layout.xaxis.range).toBeCloseToArray([0, 8], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([8, 12], 3);
+            assertScale('zoom');
+
+            return Plotly.relayout(gd, 'dragmode', 'pan');
+        })
+        .then(function() {
+            return mouseTo([centerX, centerY], [centerX + 50, centerY]);
+        })
+        .then(function() {
+            expect(gd.layout.xaxis.range).toBeCloseToArray([-2, 6], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([8, 12], 3);
+            assertScale('pan');
+
+            return Plotly.relayout(gd, 'xaxis.range', [0, 4]);
+        })
+        .then(function() {
+            // y grows to keep the ratio, about the same center
+            expect(gd.layout.xaxis.range).toBeCloseToArray([0, 4], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([9, 11], 3);
+            assertScale('relayout of one axis');
+        })
+        .then(done, done.fail);
+    });
+
     it('@gl data-referenced annotations should update on drag', function(done) {
         function assertAnnotation(xy) {
             var ann = d3Select('g.annotation-text-g').select('g');
