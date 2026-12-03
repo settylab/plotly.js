@@ -50,18 +50,28 @@ module.exports = function calc(gd, trace) {
         trace._yEnds = yObj.ends;
     }
 
-    // we need hi-precision for scatter2d,
-    // regl-scatter2d uses NaNs for bad/missing values
-    var positions = new Array(len2);
-    var _ids = new Array(len);
-    for(i = 0; i < len; i++) {
-        positions[i * 2] = x[i] === BADNUM ? NaN : x[i];
-        positions[i * 2 + 1] = y[i] === BADNUM ? NaN : y[i];
-        // Pre-compute ids.
-        _ids[i] = i;
+    // AnnZarro: Float32Array x and y of a markers-only trace on linear axes
+    // give Float32Array positions (8 B a point, uploaded as is: no fract32
+    // half), reused while the trace keeps the same x and y arrays
+    var typed = float32Positions(gd, trace, xa, ya, x, y, len);
+    var positions = typed;
+    var _ids;
+    if(!typed) {
+        // we need hi-precision for scatter2d,
+        // regl-scatter2d uses NaNs for bad/missing values
+        positions = new Array(len2);
+        _ids = new Array(len);
+        for(i = 0; i < len; i++) {
+            positions[i * 2] = x[i] === BADNUM ? NaN : x[i];
+            positions[i * 2 + 1] = y[i] === BADNUM ? NaN : y[i];
+            // Pre-compute ids.
+            _ids[i] = i;
+        }
     }
 
-    if(xa.type === 'log') {
+    if(typed) {
+        // positions are on linear axes: nothing to convert
+    } else if(xa.type === 'log') {
         for(i = 0; i < len2; i += 2) {
             positions[i] = xa.c2l(positions[i]);
         }
@@ -77,6 +87,8 @@ module.exports = function calc(gd, trace) {
     if(hasTooManyPoints && (xa.type !== 'log' && ya.type !== 'log')) {
         // FIXME: delegate this to webworker
         stash.tree = cluster(positions);
+    } else if(typed) {
+        lazyIds(stash, len);
     } else {
         stash.ids = _ids;
     }
@@ -130,6 +142,53 @@ module.exports = function calc(gd, trace) {
 
     return [{x: false, y: false, t: stash, trace: trace}];
 };
+
+// AnnZarro: Float32 positions for a trace drawn as markers alone on linear
+// axes whose x and y are Float32Arrays (the values are float32 already, so
+// nothing is lost). They are cached on the x array: the same x and y arrays
+// (and datarevision) give the same positions object, so regl-scatter2d sees
+// positions it already has and uploads nothing (a moveTraces or a restyle).
+var positionCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+function float32Positions(gd, trace, xa, ya, x, y, len) {
+    if(!(x instanceof Float32Array) || !(y instanceof Float32Array)) return null;
+    if(xa.type !== 'linear' || ya.type !== 'linear') return null;
+    if(trace.xperiodalignment || trace.yperiodalignment) return null;
+    if(trace.mode !== 'markers') return null;
+    if(trace.fill && trace.fill !== 'none') return null;
+    if((trace.error_x && trace.error_x.visible) || (trace.error_y && trace.error_y.visible)) return null;
+    if(x.length < len || y.length < len) return null;
+
+    var rev = gd.layout && gd.layout.datarevision;
+    var hit = positionCache && positionCache.get(x);
+    if(hit && hit.y === y && hit.len === len && hit.rev === rev) return hit.positions;
+
+    var positions = new Float32Array(len * 2);
+    for(var i = 0; i < len; i++) {
+        positions[i * 2] = x[i];
+        positions[i * 2 + 1] = y[i];
+    }
+    if(positionCache) positionCache.set(x, {y: y, len: len, rev: rev, positions: positions});
+    return positions;
+}
+
+// AnnZarro: point ids (0 to n-1) are made when something reads them (hover),
+// as a Uint32Array outside the JS heap; a graph without hover never does
+function lazyIds(stash, len) {
+    var ids;
+    Object.defineProperty(stash, 'ids', {
+        configurable: true,
+        enumerable: true,
+        get: function() {
+            if(!ids) {
+                ids = new Uint32Array(len);
+                for(var i = 0; i < len; i++) ids[i] = i;
+            }
+            return ids;
+        },
+        set: function(v) { ids = v; }
+    });
+}
 
 function expandForErrorBars(trace, ax, opts) {
     var extremes = trace._extremes[ax._id];
