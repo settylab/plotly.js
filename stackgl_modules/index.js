@@ -21502,7 +21502,7 @@ function createScene(options) {
     }
     for(var i = 0; i < numObjsNow(); ++i) {
       var o = objects[i]
-      if(o.isOpaque && o.isOpaque()) o.draw(cameraParams)
+      if(o.isOpaque && o.isOpaque() && !o.alwaysOnTop) o.draw(cameraParams)
     }
 
     gl.colorMask(true, true, true, true)
@@ -21774,10 +21774,10 @@ function createScene(options) {
       var obj = objects[i]
       obj.axes = axes
       obj.pixelRatio = scene.pixelRatio
-      if(obj.isOpaque && obj.isOpaque()) {
+      if(obj.isOpaque && obj.isOpaque() && !obj.alwaysOnTop) {
         obj.draw(cameraParams)
       }
-      if(obj.isTransparent && obj.isTransparent()) {
+      if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop) {
         hasTransparent = true
       }
     }
@@ -21788,7 +21788,7 @@ function createScene(options) {
       var legacyObjs = false
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isTransparent && obj.isTransparent()) {
+        if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop) {
           if(obj.drawOIT) {
             oitObjs.push(obj)
           } else {
@@ -21819,7 +21819,7 @@ function createScene(options) {
       }
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isOpaque && obj.isOpaque()) {
+        if(obj.isOpaque && obj.isOpaque() && !obj.alwaysOnTop) {
           obj.draw(cameraParams)
         }
       }
@@ -21839,7 +21839,7 @@ function createScene(options) {
 
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isTransparent && obj.isTransparent() && !(oitUse && obj.drawOIT)) {
+        if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop && !(oitUse && obj.drawOIT)) {
           obj.drawTransparent(cameraParams)
         }
       }
@@ -21867,6 +21867,29 @@ function createScene(options) {
     } else if(scene.oit !== OIT_NONE) {
       oitRelease()
       oitSetStatus(OIT_NONE)
+    }
+
+    // objects flagged alwaysOnTop: drawn last, over the composite, no depth test, premultiplied blending
+    var topDrawn = false
+    for(var i=0; i<numObjs; ++i) {
+      var obj = objects[i]
+      if(obj.alwaysOnTop) {
+        if(!topDrawn) {
+          topDrawn = true
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+          gl.viewport(0, 0, width, height)
+          gl.colorMask(true, true, true, true)
+          gl.disable(gl.DEPTH_TEST)
+          gl.enable(gl.BLEND)
+          gl.blendEquation(gl.FUNC_ADD)
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        }
+        obj.draw(cameraParams)
+        obj.drawTransparent(cameraParams)
+      }
+    }
+    if(topDrawn) {
+      gl.disable(gl.BLEND)
     }
 
     //Clear dirty flags

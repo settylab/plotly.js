@@ -434,6 +434,7 @@ proto.update = function(data) {
             this.scatterPlot.highlightScale = 1;
             this.scene.glplot.add(this.scatterPlot);
         }
+        this.scatterPlot.alwaysOnTop = !!data.alwaysontop;
     } else if(this.scatterPlot) {
         this.scene.glplot.remove(this.scatterPlot);
         this.scatterPlot.dispose();
