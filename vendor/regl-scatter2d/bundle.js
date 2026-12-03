@@ -451,6 +451,12 @@ Scatter.prototype.update = function () {
     maxSize = this.maxSize,
     maxColors = this.maxColors,
     palette = this.palette;
+
+  // AnnZarro: a group whose typed positions are given again in another slot
+  // (the traces were reordered) moves there with its GPU buffers, so nothing
+  // is uploaded again
+  var moved = rematchGroups(groups, args);
+  if (moved) groups = moved;
   this.groups = groups = args.map(function (options, i) {
     var group = groups[i];
     if (options === undefined) return group;
@@ -942,17 +948,68 @@ Scatter.prototype.updatePalette = function (palette) {
 };
 
 // remove unused stuff
+function destroyGroup(group) {
+  group.sizeBuffer.destroy();
+  group.positionBuffer.destroy();
+  group.positionFractBuffer.destroy();
+  group.colorBuffer.destroy();
+  group.activation.forEach(function (b) {
+    return b && b.destroy && b.destroy();
+  });
+  group.selectionBuffer.destroy();
+  if (group.elements) group.elements.destroy();
+}
+
+// AnnZarro: the typed positions array an update's options give, if any
+function typedPositionsOf(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null;
+  var p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points;
+  return p && ArrayBuffer.isView(p) ? p : null;
+}
+
+// AnnZarro: the groups for an update in which a group's typed positions
+// (the same array object) come in another slot; null when none moved, and
+// the update then works on the slots as before. Groups left over are reused
+// for slots that bring new positions, and destroyed when none is left.
+function rematchGroups(groups, args) {
+  var n = args.length,
+    slot = new Array(n),
+    used = new Array(groups.length),
+    moved = false,
+    i,
+    j;
+  for (i = 0; i < n; i++) {
+    var p = typedPositionsOf(args[i]);
+    if (!p) continue;
+    for (j = 0; j < groups.length; j++) {
+      if (groups[j] && !used[j] && groups[j].positions === p) {
+        slot[i] = groups[j];
+        used[j] = true;
+        if (j !== i) moved = true;
+        break;
+      }
+    }
+  }
+  if (!moved) return null;
+  for (i = 0; i < n; i++) {
+    if (!slot[i] && i < groups.length && groups[i] && !used[i]) {
+      slot[i] = groups[i];
+      used[i] = true;
+    }
+  }
+  var spare = [];
+  for (j = 0; j < groups.length; j++) if (groups[j] && !used[j]) spare.push(groups[j]);
+  for (i = 0; i < n && spare.length; i++) {
+    var o = args[i];
+    if (!slot[i] && o !== undefined && typeof o !== 'function') slot[i] = spare.pop();
+  }
+  spare.forEach(destroyGroup);
+  for (i = 0; i < n; i++) if (slot[i]) slot[i].id = i;
+  return slot;
+}
 Scatter.prototype.destroy = function () {
   this.groups.forEach(function (group) {
-    group.sizeBuffer.destroy();
-    group.positionBuffer.destroy();
-    group.positionFractBuffer.destroy();
-    group.colorBuffer.destroy();
-    group.activation.forEach(function (b) {
-      return b && b.destroy && b.destroy();
-    });
-    group.selectionBuffer.destroy();
-    if (group.elements) group.elements.destroy();
+    destroyGroup(group);
   });
   this.groups.length = 0;
   this.paletteTexture.destroy();
