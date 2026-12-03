@@ -150,6 +150,20 @@ module.exports = {
             'Determines the mode of hover interactions for this scene.'
         ].join(' ')
     },
+    oit: {
+        valType: 'enumerated',
+        values: ['auto', 'off', 'D8', 'D16', 'D2-8', 'D2-16'],
+        dflt: 'auto',
+        editType: 'plot',
+        description: [
+            'Order independent transparency for translucent `scatter3d` markers.',
+            'With *auto* (or one of the prototype variants *D8*, *D16*, *D2-8* and *D2-16*)',
+            'markers blend by depth instead of by draw order, and the graphics',
+            'features it needs are probed at run time. It falls back to the',
+            'legacy order dependent pass, see `plotly_oitstatus`.',
+            '*off* always uses the legacy pass.'
+        ].join(' ')
+    },
     uirevision: {
         valType: 'any',
         editType: 'none',
