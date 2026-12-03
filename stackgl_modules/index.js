@@ -23360,6 +23360,7 @@ function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {
   var rimPass = !!(hard && !pick && !a2c && !points.discHardEdge &&
                    (points.discExport || (points.discRimScreen === true && samples > 0)))
   uniforms.hardEdge       = (hard && !a2c && !rimPass || points.discHardEdge) ? 1 : 0
+  points.discPath         = pick ? 'pick' : a2c ? 'a2c' : rimPass ? 'rim' : (hard || points.discHardEdge) ? 'hard' : 'smooth'   // last draw path, for diagnostics
   uniforms.a2c            = a2c ? 1 : 0
   uniforms.rim            = rimPass ? 0 : -1
   if(a2c) {
