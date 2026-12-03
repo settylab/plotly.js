@@ -20675,36 +20675,51 @@ function oitFreeTargets(gl, T) {
   for(i = 0; i < T.tauFbo.length; ++i) gl.deleteFramebuffer(T.tauFbo[i])
   for(i = 0; i < T.tauTex.length; ++i) gl.deleteTexture(T.tauTex[i])
   gl.deleteFramebuffer(T.accFbo)
-  gl.deleteTexture(T.accTex)
-  gl.deleteRenderbuffer(T.depthRB)
+  if(!T.accShared) gl.deleteTexture(T.accTex)
+  if(T.depthRB) gl.deleteRenderbuffer(T.depthRB)
 }
 
 // Allocates the render targets for one configuration; throws on failure.
-function oitAllocTargets(gl, caps, cfg, w, h) {
-  var T = {w: w, h: h, anchorFbo: null, anchorTex: null, tauFbo: [], tauTex: [], accFbo: null, accTex: null, depthRB: null, bytes: 0}
+function oitAllocTargets(gl, caps, cfg, w, h, accum) {
+  var T = {accShared: false, w: w, h: h, reusedBytes: 0, anchorFbo: null, anchorTex: null, tauFbo: [], tauTex: [], accFbo: null, accTex: null, depthRB: null, bytes: 0}
   var nT = cfg.K / 4
   var db = cfg.db
   var typeOf = function(f) { return f === 'f32' ? caps.fType : caps.hType }
   try {
     if(typeof window !== 'undefined' && window.__oitFailAlloc) throw new Error('forced allocation failure (test hook)')
     while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
-    T.depthRB = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, T.depthRB)
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, w, h)
-    var attachDepth = function() {
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, T.depthRB)
+    // memory diet: share the depth buffer (and the float colour buffer) of the legacy accumulation FBO,
+    // which exists at full size anyway. Its depth is 16 bit, as in today's pass (only used for occlusion).
+    var sharedDepth = !!(cfg.reuse && accum && (accum.depth || accum._depth_rb))
+    var sharedColour = !!(sharedDepth && accum._colorType === gl.FLOAT && cfg.accFmt === 'f32' && accum.color[0])
+    if(sharedDepth) accum.shape = [w, h]
+    var attachDepth
+    if(sharedDepth) {
+      attachDepth = function() {
+        if(accum.depth) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, accum.depth.handle, 0)
+        else gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, accum._depth_rb)
+      }
+      T.reusedBytes += w * h * 2 + (sharedColour ? w * h * 16 : 0)
+    } else {
+      T.depthRB = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, T.depthRB)
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, w, h)
+      attachDepth = function() {
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, T.depthRB)
+      }
+      T.bytes += w * h * 4
     }
     var check = function(what) {
       if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('incomplete ' + what)
     }
     if(cfg.anchored) {
-      T.anchorTex = oitMakeTex(gl, w, h, typeOf(cfg.accFmt))
+      T.anchorTex = oitMakeTex(gl, w, h, typeOf(cfg.anchorFmt))
       T.anchorFbo = gl.createFramebuffer()
       gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.anchorTex, 0)
       attachDepth()
       check('anchor')
-      T.bytes += w * h * oitBytesPerPixel(cfg.accFmt)
+      T.bytes += w * h * oitBytesPerPixel(cfg.anchorFmt)
     }
     for(var t = 0; t < nT; ++t) {
       T.tauTex.push(oitMakeTex(gl, w, h, typeOf(cfg.tauFmt)))
@@ -20729,13 +20744,40 @@ function oitAllocTargets(gl, caps, cfg, w, h) {
         check('tau')
       }
     }
-    T.accTex = oitMakeTex(gl, w, h, typeOf(cfg.accFmt))
+    if(sharedColour) {
+      T.accTex = accum.color[0].handle
+      T.accShared = true
+    } else {
+      T.accTex = oitMakeTex(gl, w, h, typeOf(cfg.accFmt))
+      T.bytes += w * h * oitBytesPerPixel(cfg.accFmt)
+    }
     T.accFbo = gl.createFramebuffer()
     gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.accTex, 0)
     attachDepth()
     check('accumulation')
-    T.bytes += w * h * (oitBytesPerPixel(cfg.accFmt) + 4)
+    if(sharedDepth) {
+      // the accumulation FBO may reallocate its attachments: re-attach when the handles change
+      var handles = function() { return [accum.depth ? accum.depth.handle : accum._depth_rb, accum.color[0].handle] }
+      var seen = handles()
+      T.resync = function() {
+        accum.shape = [w, h]
+        var now = handles()
+        if(now[0] === seen[0] && now[1] === seen[1]) return
+        seen = now
+        var fbos = T.tauFbo.concat([T.accFbo])
+        if(T.anchorFbo) fbos.push(T.anchorFbo)
+        for(var i = 0; i < fbos.length; ++i) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbos[i])
+          attachDepth()
+        }
+        if(sharedColour) {
+          T.accTex = now[1]
+          gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, now[1], 0)
+        }
+      }
+    }
     if(gl.getError() !== gl.NO_ERROR) throw new Error('gl error while allocating')
   } catch(e) {
     oitFreeTargets(gl, T)
@@ -21321,7 +21363,10 @@ function createScene(options) {
     var cfg = {variant: name, K: v.K, anchored: v.anchored, accFmt: caps.accFmt, tauFmt: caps.tauFmt, caps: caps, notes: []}
     cfg.mm = oitExt(gl, 'EXT_blend_minmax')
     cfg.db = oitExt(gl, 'WEBGL_draw_buffers')
-    if(cfg.anchored && !caps.anchorOK[cfg.accFmt]) {
+    // anchor in 16 bit floats unless asked otherwise (memory); test hook window.__oitAnchor = 'f32'
+    cfg.anchorFmt = (typeof window !== 'undefined' && window.__oitAnchor === 'f32') ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
+    cfg.reuse = !(typeof window !== 'undefined' && window.__oitNoReuse)
+    if(cfg.anchored && !caps.anchorOK[cfg.anchorFmt]) {
       cfg.anchored = false
       cfg.notes.push('no-minmax-anchor')
       cfg.variant = 'D2-' + cfg.K
@@ -21364,7 +21409,7 @@ function createScene(options) {
     if(!T || T.w !== width || T.h !== height) {
       oitRelease()
       try {
-        oitState.targets = oitAllocTargets(gl, cfg.caps, cfg, width, height)
+        oitState.targets = oitAllocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
       } catch(e) {
         // no MRT, then give up for this size
         if(cfg.mrt) {
@@ -21373,7 +21418,7 @@ function createScene(options) {
           cfg.passes = (cfg.anchored ? 1 : 0) + cfg.K / 4 + 1
           cfg.notes.push('mrt-alloc-failed')
           try {
-            oitState.targets = oitAllocTargets(gl, cfg.caps, cfg, width, height)
+            oitState.targets = oitAllocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
           } catch(e2) {
             oitState.targets = null
           }
@@ -21387,7 +21432,7 @@ function createScene(options) {
       }
       oitRestoreState(width, height)
       if(cfg.accFmt && !cfg.formatStr) {
-        cfg.formatStr = 'acc=' + cfg.accFmt + ',tau=' + cfg.tauFmt + (cfg.anchored ? ',anchor=' + cfg.accFmt : '')
+        cfg.formatStr = 'acc=' + cfg.accFmt + ',tau=' + cfg.tauFmt + (cfg.anchored ? ',anchor=' + cfg.anchorFmt : '') + (cfg.reuse ? ',shared=accumBuffer' : '')
       }
     }
     oitSetStatus({
@@ -21400,7 +21445,8 @@ function createScene(options) {
       nodes: cfg.K,
       passes: cfg.passes,
       mixed: !!oitState.mixed,
-      targetBytes: oitState.targets.bytes
+      targetBytes: oitState.targets.bytes,
+      reusedBytes: oitState.targets.reusedBytes
     })
     return true
   }
@@ -21438,6 +21484,7 @@ function createScene(options) {
       anchorUnit: 0, tauUnit: 1
     }
     var depthFbo = cfg.anchored ? T.anchorFbo : T.tauFbo[0]
+    if(T.resync) T.resync()
 
     gl.viewport(0, 0, width, height)
 
