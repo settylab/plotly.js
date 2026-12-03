@@ -20643,6 +20643,26 @@ function oitRunProbe(gl) {
   return res
 }
 
+// Optional per-pass GPU timers for measurements: set window.__oitTimerLog = [] to enable.
+function oitTimerEnd(gl) {
+  var log = typeof window !== 'undefined' && window.__oitTimerLog
+  if(!log || !log._open) return
+  log._open.ext.endQueryEXT(log._open.ext.TIME_ELAPSED_EXT)
+  log.push(log._open)
+  log._open = null
+}
+
+function oitTimerBegin(gl, label) {
+  var log = typeof window !== 'undefined' && window.__oitTimerLog
+  if(!log) return
+  var ext = gl.getExtension('EXT_disjoint_timer_query')
+  if(!ext) return
+  oitTimerEnd(gl)
+  var q = ext.createQueryEXT()
+  ext.beginQueryEXT(ext.TIME_ELAPSED_EXT, q)
+  log._open = {label: label, q: q, ext: ext}
+}
+
 function oitBytesPerPixel(fmt) {
   return fmt === 'f32' ? 16 : 8
 }
@@ -20666,6 +20686,7 @@ function oitAllocTargets(gl, caps, cfg, w, h) {
   var db = cfg.db
   var typeOf = function(f) { return f === 'f32' ? caps.fType : caps.hType }
   try {
+    if(typeof window !== 'undefined' && window.__oitFailAlloc) throw new Error('forced allocation failure (test hook)')
     while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
     T.depthRB = gl.createRenderbuffer()
     gl.bindRenderbuffer(gl.RENDERBUFFER, T.depthRB)
@@ -21378,7 +21399,7 @@ function createScene(options) {
       mrt: cfg.mrt,
       nodes: cfg.K,
       passes: cfg.passes,
-      mixed: false,
+      mixed: !!oitState.mixed,
       targetBytes: oitState.targets.bytes
     })
     return true
@@ -21420,6 +21441,7 @@ function createScene(options) {
 
     gl.viewport(0, 0, width, height)
 
+    oitTimerBegin(gl, 'depth')
     //1. depth of the opaque objects (as the legacy pre-pass does), into the shared depth buffer
     gl.bindFramebuffer(gl.FRAMEBUFFER, depthFbo)
     gl.enable(gl.DEPTH_TEST)
@@ -21441,6 +21463,7 @@ function createScene(options) {
     gl.enable(gl.BLEND)
 
     //2. anchor: nearest transparent depth per pixel (MIN blending)
+    oitTimerBegin(gl, 'anchor')
     if(cfg.anchored) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
       gl.clearColor(1000, 1000, 1000, 1000)
@@ -21453,6 +21476,7 @@ function createScene(options) {
     }
 
     //3. optical depth tau = -ln(1-alpha), tent-splatted into K nodes
+    oitTimerBegin(gl, 'tau')
     gl.blendFunc(gl.ONE, gl.ONE)
     gl.clearColor(0, 0, 0, 0)
     if(cfg.anchored) {
@@ -21478,6 +21502,7 @@ function createScene(options) {
     }
 
     //4. colour weighted by the transmittance in front of each fragment, accumulated
+    oitTimerBegin(gl, 'colour')
     for(t = 0; t < nT; ++t) {
       gl.activeTexture(gl.TEXTURE1 + t)
       gl.bindTexture(gl.TEXTURE_2D, T.tauTex[t])
@@ -21488,6 +21513,7 @@ function createScene(options) {
     oitDrawObjs(objs, ctx)
 
     //5. composite over the screen: normalise, apply the exact coverage 1 - exp(-sum tau)
+    oitTimerBegin(gl, 'composite')
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.disable(gl.DEPTH_TEST)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
@@ -21513,6 +21539,7 @@ function createScene(options) {
     }
     gl.activeTexture(gl.TEXTURE0)
     gl.disable(gl.BLEND)
+    oitTimerEnd(gl)
   }
 
   function numObjsNow() {
@@ -21723,6 +21750,7 @@ function createScene(options) {
         }
       }
       var oitUse = false
+      oitState.mixed = legacyObjs || axes.isTransparent()
       if(oitObjs.length > 0) {
         oitUse = oitPrepare(width, height)
       } else {
