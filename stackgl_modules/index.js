@@ -22266,7 +22266,8 @@ proto.update = function(options) {
       var glyphBounds = glyphData.bounds
 
       triVertexCount  += glyphMesh.cells.length * 3
-      lineVertexCount += glyphLines.edges.length * 2
+      // outline vertices are only drawn when lineWidth > 0: do not allocate them otherwise
+      if(this.lineWidth > 0) lineVertexCount += glyphLines.edges.length * 2
     }
   }
 
@@ -22462,7 +22463,7 @@ proto.update = function(options) {
         }
       }
 
-      var cells = glyphLines.edges
+      var cells = this.lineWidth > 0 ? glyphLines.edges : []
       var verts = glyphLines.positions
 
       for(var j=0; j<cells.length; ++j) {
