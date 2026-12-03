@@ -4,6 +4,9 @@
 >
 > - Equal-aspect pan and zoom no longer recalculates every regl trace when all axis ranges in the constraint group are fixed.
 > - A 2D graph makes one WebGL context instead of two (no focus-layer context), because Safari counts released contexts until garbage collection.
+> - Translucent 3D markers (`scatter3d`) blend by depth, not by draw order (order independent transparency, `scene.oit`, default `auto`). It falls back to the old pass where the GPU lacks float render targets, and says so through `getOITStatus()` and the `plotly_oitstatus` event.
+> - Circle markers of `scatter3d` are drawn as one-vertex discs (`scene.markerrender`, default `auto`) instead of about 100 vertices of glyph mesh: much less memory and faster.
+> - A `scatter3d` trace with `alwaysontop: true` is drawn last, over everything, without depth test (for a focus ring).
 > - AnnZarro builds a strict (no `eval` or `Function`), partial bundle of the trace types it draws.
 >
 > Every change, with its reason and upstream status: [ANNZARRO_CHANGES.md](ANNZARRO_CHANGES.md).
