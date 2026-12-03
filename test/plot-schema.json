@@ -7365,6 +7365,31 @@
       false
      ]
     },
+    "markerrender": {
+     "description": "Determines how circle markers of *scatter3d* traces are drawn. *glyph* draws each marker from a vectorised glyph mesh (about 100 vertices per point). *disc* draws it as a single point sprite with a round cutout (one vertex per point), which needs far less memory and draws much faster. *auto* uses *disc* where it is supported and falls back to *glyph* otherwise (other symbols, a marker outline, projections on the axes, or a marker larger than the GPU point size limit).",
+     "dflt": "auto",
+     "editType": "plot",
+     "valType": "enumerated",
+     "values": [
+      "auto",
+      "disc",
+      "glyph"
+     ]
+    },
+    "oit": {
+     "description": "Order independent transparency for translucent `scatter3d` markers. With *auto* (or one of the prototype variants *D8*, *D16*, *D2-8* and *D2-16*) markers blend by depth instead of by draw order, and the graphics features it needs are probed at run time. It falls back to the legacy order dependent pass, see `plotly_oitstatus`. *off* always uses the legacy pass.",
+     "dflt": "auto",
+     "editType": "plot",
+     "valType": "enumerated",
+     "values": [
+      "auto",
+      "off",
+      "D8",
+      "D16",
+      "D2-8",
+      "D2-16"
+     ]
+    },
     "role": "object",
     "uirevision": {
      "description": "Controls persistence of user-driven changes in camera attributes. Defaults to `layout.uirevision`.",
@@ -66996,6 +67021,12 @@
   "scatter3d": {
    "animatable": false,
    "attributes": {
+    "alwaysontop": {
+     "description": "If *true*, the markers of this trace are drawn last, on top of everything else in the scene, without depth testing, in trace order. Use it for a highlight that must never be hidden by other points. The markers stay pickable.",
+     "dflt": false,
+     "editType": "calc",
+     "valType": "boolean"
+    },
     "connectgaps": {
      "description": "Determines whether or not gaps (i.e. {nan} or missing values) in the provided data arrays are connected.",
      "dflt": false,
