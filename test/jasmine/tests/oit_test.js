@@ -49,7 +49,7 @@ describe('order independent transparency rendering', function() {
     });
 
     afterEach(function() {
-        window.__oitDisableExt = null;
+        window.__plotlyOITTestHooks = null;
         Plotly.purge(gd);
         destroyGraphDiv();
     });
@@ -131,7 +131,7 @@ describe('order independent transparency rendering', function() {
         var off;
         plot(2.5, 0.5, {oit: 'off'}).then(function() {
             off = allPixels();
-            window.__oitDisableExt = ['WEBGL_color_buffer_float', 'EXT_color_buffer_half_float'];
+            window.__plotlyOITTestHooks = {disableExt: ['WEBGL_color_buffer_float', 'EXT_color_buffer_half_float']};
             gd.on('plotly_oitstatus', function(s) { statusEvents.push(s); });
             glplot().resetOIT();
             glplot().setOIT('D16');

@@ -20410,11 +20410,22 @@ var OIT_VARIANTS = {
   'D2-16': {K: 16, anchored: false}
 }
 
-function oitDisabledExt() {
-  return (typeof window !== 'undefined' && window.__oitDisableExt) || []
+// TEST HOOKS ONLY. window.__plotlyOITTestHooks = {disableExt: ['WEBGL_draw_buffers', ...] (pretend these extensions
+// are missing), failAlloc: true (make the render target allocation fail), anchorF32: true (32 bit anchor instead of
+// 16 bit), noReuse: true (own colour and depth targets instead of sharing the accumBuffer's), timerLog: [] (record
+// per-pass EXT_disjoint_timer_query timers; costs nothing when unset)}. The object is read when a scene is created
+// and again on scene.setOIT() / scene.resetOIT(), never per frame. Nothing here is a supported API.
+var OIT_HOOKS = {}
+
+function oitLoadHooks() {
+  OIT_HOOKS = (typeof window !== 'undefined' && window.__plotlyOITTestHooks) || {}
 }
 
-// getExtension that honours the test hook window.__oitDisableExt = ['WEBGL_draw_buffers', ...]
+function oitDisabledExt() {
+  return OIT_HOOKS.disableExt || []
+}
+
+// getExtension that honours the test hook disableExt
 function oitExt(gl, name) {
   if(oitDisabledExt().indexOf(name) >= 0) return null
   return gl.getExtension(name)
@@ -20643,9 +20654,9 @@ function oitRunProbe(gl) {
   return res
 }
 
-// Optional per-pass GPU timers for measurements: set window.__oitTimerLog = [] to enable.
+// Optional per-pass GPU timers for measurements (test hook timerLog).
 function oitTimerEnd(gl) {
-  var log = typeof window !== 'undefined' && window.__oitTimerLog
+  var log = OIT_HOOKS.timerLog
   if(!log || !log._open) return
   log._open.ext.endQueryEXT(log._open.ext.TIME_ELAPSED_EXT)
   log.push(log._open)
@@ -20653,7 +20664,7 @@ function oitTimerEnd(gl) {
 }
 
 function oitTimerBegin(gl, label) {
-  var log = typeof window !== 'undefined' && window.__oitTimerLog
+  var log = OIT_HOOKS.timerLog
   if(!log) return
   var ext = gl.getExtension('EXT_disjoint_timer_query')
   if(!ext) return
@@ -20686,7 +20697,7 @@ function oitAllocTargets(gl, caps, cfg, w, h, accum) {
   var db = cfg.db
   var typeOf = function(f) { return f === 'f32' ? caps.fType : caps.hType }
   try {
-    if(typeof window !== 'undefined' && window.__oitFailAlloc) throw new Error('forced allocation failure (test hook)')
+    if(OIT_HOOKS.failAlloc) throw new Error('forced allocation failure (test hook)')
     while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
     // memory diet: share the depth buffer (and the float colour buffer) of the legacy accumulation FBO,
     // which exists at full size anyway. Its depth is 16 bit, as in today's pass (only used for occlusion).
@@ -20838,6 +20849,7 @@ function oitDepthExtent(objs, cp, sceneBounds) {
 }
 
 function createScene(options) {
+  oitLoadHooks()
   options = options || {}
   options.camera = options.camera || {}
 
@@ -21335,6 +21347,7 @@ function createScene(options) {
 
   // mode: 'off' | 'auto' | 'D8' | 'D16' | 'D2-8' | 'D2-16'
   scene.setOIT = function(mode) {
+    oitLoadHooks()
     oitRelease()
     oitState.cfg = null
     oitState.reason = null
@@ -21343,8 +21356,9 @@ function createScene(options) {
     dirty = true
   }
 
-  // forget the cached probe and configuration (used after toggling window.__oitDisableExt in tests)
+  // forget the cached probe and configuration (used after changing the test hooks)
   scene.resetOIT = function() {
+    oitLoadHooks()
     oitRelease()
     for(var i = oitProbeCache.length - 1; i >= 0; --i) {
       if(oitProbeCache[i].gl === gl) oitProbeCache.splice(i, 1)
@@ -21363,9 +21377,9 @@ function createScene(options) {
     var cfg = {variant: name, K: v.K, anchored: v.anchored, accFmt: caps.accFmt, tauFmt: caps.tauFmt, caps: caps, notes: []}
     cfg.mm = oitExt(gl, 'EXT_blend_minmax')
     cfg.db = oitExt(gl, 'WEBGL_draw_buffers')
-    // anchor in 16 bit floats unless asked otherwise (memory); test hook window.__oitAnchor = 'f32'
-    cfg.anchorFmt = (typeof window !== 'undefined' && window.__oitAnchor === 'f32') ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
-    cfg.reuse = !(typeof window !== 'undefined' && window.__oitNoReuse)
+    // anchor in 16 bit floats unless asked otherwise (memory); test hook anchorF32
+    cfg.anchorFmt = OIT_HOOKS.anchorF32 ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
+    cfg.reuse = !OIT_HOOKS.noReuse
     if(cfg.anchored && !caps.anchorOK[cfg.anchorFmt]) {
       cfg.anchored = false
       cfg.notes.push('no-minmax-anchor')
