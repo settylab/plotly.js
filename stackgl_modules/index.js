@@ -22077,7 +22077,7 @@ function discFrag(outline) {
   return [
     outline ? '#define OUTLINE' : '',
     'precision highp float;',
-    'uniform float opacity, hardEdge, lineHalf, a2c;',
+    'uniform float opacity, hardEdge, lineHalf, a2c, rim;',
     'varying vec4 interpColor;',
     'varying float vA;',
     'varying float vB;',
@@ -22099,6 +22099,10 @@ function discFrag(outline) {
     '#else',
     '  if (cf <= 0.0) discard;',
     '#endif',
+    '  if (rim > -0.5) {',
+    '    if (rim < 0.5 && c.a < 0.999) discard;',   // pass 0: fully covered pixels only (opaque cores, depth written)
+    '    if (rim > 0.5 && (c.a >= 0.999 || c.a <= 0.0)) discard;',   // pass 1: partial-coverage rim pixels, blended over
+    '  }',
     '  gl_FragColor = a2c > 0.5 ? c * inversesqrt(max(c.a, 1e-4)) * (c.a > 0.0 ? 1.0 : 0.0) : c;',   // a2c: coverage ~ sqrt(a) from alpha-to-coverage times sqrt(a) from the over blend = a
     '}'
   ].join('\n')
@@ -22389,6 +22393,11 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
   var a2c = !!(hard && !pick && points.discA2C !== false && gl.getParameter(gl.SAMPLES) > 0)
   uniforms.hardEdge       = (hard && !a2c || points.discHardEdge) ? 1 : 0
   uniforms.a2c            = a2c ? 1 : 0
+  // Export on a target without multisampling: opaque cores first (depth written), then the antialiased rim
+  // blended over with depth test and no depth write. Only used by toImage (points.discExport), never interactively.
+  var rimPass = !!(hard && !pick && !a2c && points.discExport && !points.discHardEdge)
+  if(rimPass) uniforms.hardEdge = 0
+  uniforms.rim = rimPass ? 0 : -1
   if(a2c) {
     gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
     gl.enable(gl.BLEND)
@@ -22397,6 +22406,15 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
 
   set.vao.bind()
   set.vao.draw(gl.POINTS, points.vertexCount)
+  if(rimPass) {
+    uniforms.rim = 1
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.depthMask(false)
+    set.vao.draw(gl.POINTS, points.vertexCount)
+    gl.depthMask(true)
+    gl.disable(gl.BLEND)
+  }
   set.vao.unbind()
   if(a2c) {
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
