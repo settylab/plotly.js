@@ -21767,9 +21767,10 @@ function PointCloud(
   this.discActive      = false
   this.discBlocker     = ''
   this.discHardEdge    = false
-  this.discShader      = null
-  this.discPickShader  = null
-  this.discVao         = null
+  this.discSet         = null
+  this.discCur         = null
+  this.discOutline     = false
+  this.lineColorBuffer = null
   this.sizeBuffer      = null
   this.pointSizeRange  = null
 
@@ -22001,11 +22002,16 @@ var CLIP_GROUP    = [NEG_INFINITY3, POS_INFINITY3]
 // ---------------------------------------------------------------------------
 // Disc markers: a circle marker drawn as ONE gl.POINTS vertex (round cutout in the fragment shader)
 // instead of a 104 vertex vectorised "●" glyph mesh. Screen-aligned at constant pixel size, like the glyph.
+//   '●' circle: filled disc, optionally with an edge ring (marker.line, lineColor attribute)
+//   '○' circle-open: hollow ring in the marker colour
+// Opaque pass: hard edge, alpha 1 (blending is off there, a partial alpha edge would show the page through).
+// Transparent pass: 1 px smooth edge, composited as premultiplied-style colour like the glyph path.
 // ---------------------------------------------------------------------------
-var DISC_GLYPH = '●'
+var DISC_FILL = '●'
+var DISC_OPEN = '○'
 
-// 'auto' uses discs for opaque traces too (set false to use discs for transparent traces only)
-var DISC_AUTO_OPAQUE = false
+// 'auto' also uses discs for opaque traces (edge pixels differ from the glyph by about 1 px, no wrong colours)
+var DISC_AUTO_OPAQUE = true
 
 var DISC_OUT_OF_RANGE = [
   'bool outOfRange(float a, float b, float p) {',
@@ -22016,93 +22022,123 @@ var DISC_OUT_OF_RANGE = [
   '}'
 ].join('\n')
 
-var DISC_VERT = [
-  'precision highp float;',
-  DISC_OUT_OF_RANGE,
-  'attribute vec3 position;',
-  'attribute vec4 color;',
-  'attribute float size;',
-  'attribute vec4 id;',
-  'uniform mat4 model, view, projection;',
-  'uniform vec2 screenSize;',
-  'uniform vec3 clipBounds[2];',
-  'uniform float highlightScale, pixelRatio, unitRadius;',
-  'uniform vec2 unitCenter;',
-  'uniform vec4 highlightId;',
-  'varying vec4 interpColor;',
-  'varying vec4 pickId;',
-  'varying float vRadius;',
-  'varying float vHalf;',
-  'void main() {',
-  '  if (outOfRange(clipBounds[0], clipBounds[1], position)) {',
-  '    gl_Position = vec4(0, 0, 0, 0);',
-  '    gl_PointSize = 1.0;',
-  '    vRadius = 0.0;',
-  '    vHalf = 1.0;',
-  '  } else {',
-  '    float scale = pixelRatio;',
-  '    if (distance(highlightId.bgr, id.bgr) < 0.001) {',
-  '      scale *= highlightScale;',
-  '    }',
-  '    vec4 clipPosition = projection * (view * (model * vec4(position, 1.0)));',
-  '    clipPosition /= clipPosition.w;',
-  '    gl_Position = clipPosition + vec4(screenSize * scale * size * vec2(unitCenter.x, -unitCenter.y), 0.0, 0.0);',
-  '    float r = scale * size * unitRadius;',
-  '    vRadius = r;',
-  '    vHalf = r + 1.0;',
-  '    gl_PointSize = 2.0 * vHalf;',
-  '    interpColor = color;',
-  '    pickId = id;',
-  '  }',
-  '}'
-].join('\n')
+function discVert(outline) {
+  return [
+    outline ? '#define OUTLINE' : '',
+    'precision highp float;',
+    DISC_OUT_OF_RANGE,
+    'attribute vec3 position;',
+    'attribute vec4 color;',
+    'attribute float size;',
+    'attribute vec4 id;',
+    '#ifdef OUTLINE',
+    'attribute vec4 lineColor;',
+    'varying vec4 interpLine;',
+    '#endif',
+    'uniform mat4 model, view, projection;',
+    'uniform vec2 screenSize;',
+    'uniform vec3 clipBounds[2];',
+    'uniform float highlightScale, pixelRatio, unitA, unitB, lineHalf;',
+    'uniform vec2 unitCenter;',
+    'uniform vec4 highlightId;',
+    'varying vec4 interpColor;',
+    'varying vec4 pickId;',
+    'varying float vA;',
+    'varying float vB;',
+    'varying float vHalf;',
+    'void main() {',
+    '  if (outOfRange(clipBounds[0], clipBounds[1], position)) {',
+    '    gl_Position = vec4(0, 0, 0, 0);',
+    '    gl_PointSize = 1.0;',
+    '    vA = -1.0; vB = 0.0; vHalf = 1.0;',
+    '  } else {',
+    '    float scale = pixelRatio;',
+    '    if (distance(highlightId.bgr, id.bgr) < 0.001) {',
+    '      scale *= highlightScale;',
+    '    }',
+    '    vec4 clipPosition = projection * (view * (model * vec4(position, 1.0)));',
+    '    clipPosition /= clipPosition.w;',
+    '    gl_Position = clipPosition + vec4(screenSize * scale * size * vec2(unitCenter.x, -unitCenter.y), 0.0, 0.0);',
+    '    vB = scale * size * unitB;',
+    '    vA = unitA < 0.0 ? -1.0 : scale * size * unitA;',
+    '    vHalf = vB + lineHalf + 1.0;',
+    '    gl_PointSize = 2.0 * vHalf;',
+    '    interpColor = color;',
+    '    pickId = id;',
+    '#ifdef OUTLINE',
+    '    interpLine = lineColor;',
+    '#endif',
+    '  }',
+    '}'
+  ].join('\n')
+}
 
-var DISC_FRAG = [
-  'precision highp float;',
-  'uniform float opacity, hardEdge;',
-  'varying vec4 interpColor;',
-  'varying float vRadius;',
-  'varying float vHalf;',
-  'void main() {',
-  '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
-  '  float cover = hardEdge > 0.5 ? step(d, vRadius) : clamp(vRadius - d + 0.5, 0.0, 1.0);',
-  '  if (cover <= 0.0 || interpColor.a * opacity == 0.) discard;',
-  '  gl_FragColor = interpColor * (opacity * cover);',
-  '}'
-].join('\n')
+function discFrag(outline) {
+  return [
+    outline ? '#define OUTLINE' : '',
+    'precision highp float;',
+    'uniform float opacity, hardEdge, lineHalf;',
+    'varying vec4 interpColor;',
+    'varying float vA;',
+    'varying float vB;',
+    'varying float vHalf;',
+    '#ifdef OUTLINE',
+    'varying vec4 interpLine;',
+    '#endif',
+    'void main() {',
+    '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
+    '  float cf = hardEdge > 0.5 ? step(d, vB) * step(vA, d)',
+    '                            : clamp(vB - d + 0.5, 0.0, 1.0) * clamp(d - vA + 0.5, 0.0, 1.0);',
+    '  if (interpColor.a * opacity == 0.) cf = 0.;',
+    '  vec4 c = interpColor * (opacity * cf);',
+    '#ifdef OUTLINE',
+    '  float cl = hardEdge > 0.5 ? step(abs(d - vB), lineHalf) : clamp(lineHalf - abs(d - vB) + 0.5, 0.0, 1.0);',
+    '  c = c * (1.0 - cl) + interpLine * (opacity * cl);',
+    '  if (cf + cl <= 0.0) discard;',
+    '#else',
+    '  if (cf <= 0.0) discard;',
+    '#endif',
+    '  gl_FragColor = c;',
+    '}'
+  ].join('\n')
+}
 
 var DISC_PICK_FRAG = [
   'precision highp float;',
-  'uniform float pickGroup;',
+  'uniform float pickGroup, lineHalf;',
   'varying vec4 pickId;',
-  'varying float vRadius;',
+  'varying float vA;',
+  'varying float vB;',
   'varying float vHalf;',
   'void main() {',
   '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
-  '  if (d > vRadius) discard;',
+  '  if (d > vB + lineHalf || d < vA) discard;',
   '  gl_FragColor = vec4(pickGroup, pickId.bgr);',
   '}'
 ].join('\n')
 
-function createDiscShader(gl, frag) {
-  var shader = createShaderWrapper(gl, {vertex: DISC_VERT, fragment: frag})
+function createDiscShader(gl, outline, pick) {
+  var shader = createShaderWrapper(gl, {vertex: discVert(outline), fragment: pick ? DISC_PICK_FRAG : discFrag(outline)})
   var attr = shader.attributes
   attr.position.location = 0
   attr.color.location = 1
   attr.size.location = 2
   attr.id.location = 3
+  if(outline && attr.lineColor) attr.lineColor.location = 4
   return shader
 }
 
-function isAllDiscGlyph(glyphs, n) {
+// 'fill', 'open', or '' when the symbols are anything else
+function discKind(glyphs, n) {
+  var first
   if(isArrayOrTypedArray(glyphs)) {
-    if(glyphs.length < n) return false
-    for(var i = 0; i < n; ++i) {
-      if(glyphs[i] !== DISC_GLYPH) return false
-    }
-    return true
+    if(glyphs.length < n || n === 0) return ''
+    first = glyphs[0]
+    for(var i = 0; i < n; ++i) if(glyphs[i] !== first) return ''
+  } else {
+    first = glyphs
   }
-  return glyphs === DISC_GLYPH
+  return first === DISC_FILL ? 'fill' : first === DISC_OPEN ? 'open' : ''
 }
 
 // Returns '' when the disc path can draw this update, otherwise the reason it cannot
@@ -22112,74 +22148,110 @@ proto._discBlocker = function(options) {
   if(!options.position) return 'no positions'
   if(!this.useOrtho) return 'perspective sizing'
   for(var i = 0; i < 3; ++i) if(this.axesProject[i]) return 'axes projection'
-  if(this.lineWidth > 0) return 'marker outline'
   var angles = options.angle
   if(angles && (!isArrayOrTypedArray(angles) || angles.length)) return 'marker angle'
   var al = options.alignment
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
-  if(!isAllDiscGlyph(options.glyph, options.position.length)) return 'symbol is not circle'
-  if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color)) return 'opaque trace in auto mode'
+  var kind = discKind(options.glyph, options.position.length)
+  if(!kind) return 'symbol is not circle or circle-open'
+  if(kind === 'open' && this.lineWidth > 0) return 'circle-open with marker outline'
+  if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color) &&
+     !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
   return ''
 }
 
 function hasAlphaColors(colors) {
-  if(!isArrayOrTypedArray(colors) || !isArrayOrTypedArray(colors[0])) {
-    return isArrayOrTypedArray(colors) && colors.length === 4 && colors[3] < 1
-  }
+  if(!isArrayOrTypedArray(colors)) return false
+  if(!isArrayOrTypedArray(colors[0])) return colors.length === 4 && colors[3] < 1
   for(var i = 0; i < colors.length; ++i) {
     if(colors[i].length === 4 && colors[i][3] < 1) return true
   }
   return false
 }
 
-proto._discSetup = function() {
+proto._discSetup = function(kind, outline) {
   var gl = this.gl
-  if(!this.discShader) {
-    this.discShader = createDiscShader(gl, DISC_FRAG)
-    this.discPickShader = createDiscShader(gl, DISC_PICK_FRAG)
-    this.sizeBuffer = createBuffer(gl)
-    this.discVao = createVAO(gl, [
+  if(!this.sizeBuffer) this.sizeBuffer = createBuffer(gl)
+  if(outline && !this.lineColorBuffer) this.lineColorBuffer = createBuffer(gl)
+  var key = outline ? 'outline' : 'plain'
+  if(!this.discSet) this.discSet = {}
+  if(!this.discSet[key]) {
+    var attrs = [
       { buffer: this.pointBuffer, size: 3, type: gl.FLOAT },
       { buffer: this.colorBuffer, size: 4, type: gl.FLOAT },
       { buffer: this.sizeBuffer, size: 1, type: gl.FLOAT },
       { buffer: this.idBuffer, size: 4, type: gl.UNSIGNED_BYTE, normalized: true }
-    ])
+    ]
+    if(outline) attrs.push({ buffer: this.lineColorBuffer, size: 4, type: gl.FLOAT })
+    this.discSet[key] = {
+      shader: createDiscShader(gl, outline, false),
+      pickShader: createDiscShader(gl, outline, true),
+      vao: createVAO(gl, attrs)
+    }
   }
-  // Shape of the glyph, in the units the glyph shaders use (already divided by this.pixelRatio)
-  var g = get_glyphData(DISC_GLYPH, {family: 'normal', style: 'normal', weight: 'normal', variant: 'normal'}, this.pixelRatio)
+  this.discCur = this.discSet[key]
+  this.discOutline = outline
+  // Radii of the glyph, in the units the glyph shaders use (already divided by the pixelRatio the glyph was cached with).
+  // The disc is centred on the point: the glyph's own centre sits a little off (font bearings, up to ~0.012 * size px)
+  // and differs between glyph cache entries, so it is not reproduced.
+  var font = {family: 'normal', style: 'normal', weight: 'normal', variant: 'normal'}
+  var g = get_glyphData(kind === 'open' ? DISC_OPEN : DISC_FILL, font, this.pixelRatio)
   var b = g.bounds
   var cx = 0.5 * (b[0][0] + b[1][0])
   var cy = 0.5 * (b[0][1] + b[1][1])
-  var rsum = 0
   var lp = g.lines.positions
-  for(var i = 0; i < lp.length; ++i) rsum += Math.hypot(lp[i][0] - cx, lp[i][1] - cy)
-  this.discUnit = {cx: cx, cy: cy, r: rsum / lp.length}
+  var rs = []
+  var i
+  if(kind === 'fill') {
+    var s = 0
+    for(i = 0; i < lp.length; ++i) s += Math.hypot(lp[i][0] - cx, lp[i][1] - cy)
+    this.discUnit = {cx: 0, cy: 0, a: -1, b: s / lp.length}
+  } else {
+    // ring: outer and inner polygon radii
+    var mp = g.mesh.positions
+    var rmin = Infinity, rmax = -Infinity
+    for(i = 0; i < mp.length; ++i) {
+      var r = Math.hypot(mp[i][0] - cx, mp[i][1] - cy)
+      rs.push(r); rmin = Math.min(rmin, r); rmax = Math.max(rmax, r)
+    }
+    var mid = 0.5 * (rmin + rmax), so = 0, no = 0, si = 0, ni = 0
+    for(i = 0; i < rs.length; ++i) {
+      if(rs[i] > mid) { so += rs[i]; no++ } else { si += rs[i]; ni++ }
+    }
+    this.discUnit = {cx: 0, cy: 0, a: si / ni, b: so / no}
+  }
 }
 
 // Fill the disc buffers, 1 vertex per point. Returns false if the disc path cannot be used.
 proto._updateDisc = function(options) {
   var gl = this.gl
+  var points = options.position
+  var n = points.length
+  var kind = discKind(options.glyph, n)
+  var outline = kind === 'fill' && this.lineWidth > 0
   try {
-    this._discSetup()
+    this._discSetup(kind, outline)
   } catch(e) {
     this.discBlocker = 'disc shader failed: ' + e
     return false
   }
 
-  var points = options.position
   var colors = options.color
+  var lineColors = options.lineColor
   var sizes  = options.size
-  var n = points.length
 
   var positionArray = pool.mallocFloat(3 * n)
   var colorArray    = pool.mallocFloat(4 * n)
   var sizeArray     = pool.mallocFloat(n)
   var idArray       = pool.mallocUint32(n)
+  var lineArray     = outline ? pool.mallocFloat(4 * n) : null
 
   var lowerBound = [ Infinity, Infinity, Infinity]
   var upperBound = [-Infinity,-Infinity,-Infinity]
   var color = [0, 0, 0, 1]
+  var lineColor = [0, 0, 0, 1]
   var isColorArray = isArrayOrTypedArray(colors) && isArrayOrTypedArray(colors[0])
+  var isLineColorArray = isArrayOrTypedArray(lineColors) && isArrayOrTypedArray(lineColors[0])
   var sizeIsArray = isArrayOrTypedArray(sizes)
   var sizeScalar = sizeIsArray ? 0 : sizes ? +sizes : 12
   var maxSize = 0
@@ -22207,6 +22279,27 @@ proto._updateDisc = function(options) {
       color[3] = 1
     }
 
+    if(outline) {
+      if(isArrayOrTypedArray(lineColors)) {
+        var lc
+        if(isLineColorArray) lc = i < lineColors.length ? lineColors[i] : [0, 0, 0, 0]
+        else lc = lineColors
+        if(lc.length === 3) {
+          lineColor[0] = lc[0]; lineColor[1] = lc[1]; lineColor[2] = lc[2]; lineColor[3] = 1
+        } else if(lc.length === 4) {
+          lineColor[0] = lc[0]; lineColor[1] = lc[1]; lineColor[2] = lc[2]; lineColor[3] = lc[3]
+          if(!this.hasAlpha && lc[3] < 1) this.hasAlpha = true
+        }
+      } else {
+        lineColor[0] = lineColor[1] = lineColor[2] = 0
+        lineColor[3] = 1
+      }
+      lineArray[4 * m]     = lineColor[0]
+      lineArray[4 * m + 1] = lineColor[1]
+      lineArray[4 * m + 2] = lineColor[2]
+      lineArray[4 * m + 3] = lineColor[3]
+    }
+
     var size = sizeIsArray ? (i < sizes.length ? +sizes[i] : 12) : sizeScalar
     if(size > maxSize) maxSize = size
 
@@ -22227,13 +22320,16 @@ proto._updateDisc = function(options) {
   // Largest sprite in device pixels (+2 for the antialiasing margin) against the driver's point size cap
   var range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)
   this.pointSizeRange = [range[0], range[1]]
-  var maxPx = 2 * (maxSize * this.discUnit.r * this.pixelRatio * Math.max(1, this.highlightScale || 1) + 1)
+  this.lineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)
+  var maxPx = 2 * (maxSize * this.discUnit.b * this.pixelRatio * Math.max(1, this.highlightScale || 1) +
+                   this._discLineHalf(this.pixelRatio) + 1)
   if(maxPx > range[1]) {
     this.discBlocker = 'marker size ' + maxPx.toFixed(0) + ' px exceeds point size cap ' + range[1]
     pool.free(positionArray)
     pool.free(colorArray)
     pool.free(sizeArray)
     pool.free(idArray)
+    if(lineArray) pool.free(lineArray)
     return false
   }
 
@@ -22247,17 +22343,29 @@ proto._updateDisc = function(options) {
   this.colorBuffer.update(colorArray.subarray(0, 4 * m))
   this.sizeBuffer.update(sizeArray.subarray(0, m))
   this.idBuffer.update(idArray.subarray(0, m))
+  if(outline) this.lineColorBuffer.update(lineArray.subarray(0, 4 * m))
+  else if(this.lineColorBuffer) this.lineColorBuffer.update(1)
   this.glyphBuffer.update(1) // release the glyph buffer, it is not used by discs
 
   pool.free(positionArray)
   pool.free(colorArray)
   pool.free(sizeArray)
   pool.free(idArray)
+  if(lineArray) pool.free(lineArray)
   return true
 }
 
-function drawDisc(shader, points, camera, pixelRatio) {
+// Half width in device pixels of the edge ring: marker.line.width as today's gl.lineWidth, which the driver clamps
+proto._discLineHalf = function(pixelRatio) {
+  if(!this.discOutline) return 0
+  var r = this.lineWidthRange || [1, 1]
+  return 0.5 * Math.max(r[0], Math.min(r[1], this.lineWidth * pixelRatio))
+}
+
+function drawDisc(points, camera, pixelRatio, pick, hard) {
   var gl = points.gl
+  var set = points.discCur
+  var shader = pick ? set.pickShader : set.shader
   var uniforms = shader.uniforms
   shader.bind()
   uniforms.model      = camera.model      || IDENTITY
@@ -22272,13 +22380,15 @@ function drawDisc(shader, points, camera, pixelRatio) {
   uniforms.opacity        = points.opacity
   uniforms.pickGroup      = points.pickId / 255.0
   uniforms.pixelRatio     = pixelRatio
-  uniforms.unitRadius     = points.discUnit.r
+  uniforms.unitA          = points.discUnit.a
+  uniforms.unitB          = points.discUnit.b
   uniforms.unitCenter     = [points.discUnit.cx, points.discUnit.cy]
-  uniforms.hardEdge       = points.discHardEdge ? 1 : 0
+  uniforms.lineHalf       = points._discLineHalf(pixelRatio)
+  uniforms.hardEdge       = (hard || points.discHardEdge) ? 1 : 0
 
-  points.discVao.bind()
-  points.discVao.draw(gl.POINTS, points.vertexCount)
-  points.discVao.unbind()
+  set.vao.bind()
+  set.vao.draw(gl.POINTS, points.vertexCount)
+  set.vao.unbind()
 }
 
 function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw) {
@@ -22291,7 +22401,8 @@ function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forc
   if(transparent === points.hasAlpha || forceDraw) {
 
     if(points.discActive) {
-      drawDisc(pshader === points.pickProjectShader ? points.discPickShader : points.discShader, points, camera, pixelRatio)
+      var isPick = pshader === points.pickProjectShader
+      drawDisc(points, camera, pixelRatio, isPick, isPick || !transparent)
       return
     }
 
@@ -22511,6 +22622,7 @@ proto.update = function(options) {
     return
   }
   if(this.sizeBuffer) this.sizeBuffer.update(1) // release the disc buffers while glyphs are in use
+  if(this.lineColorBuffer) this.lineColorBuffer.update(1)
 
   //Text font
   var font = {
@@ -22834,11 +22946,14 @@ proto.dispose = function() {
 
   //Vertex array
   this.vao.dispose()
-  if(this.discShader) {
-    this.discShader.dispose()
-    this.discPickShader.dispose()
-    this.discVao.dispose()
+  if(this.discSet) {
+    for(var k in this.discSet) {
+      this.discSet[k].shader.dispose()
+      this.discSet[k].pickShader.dispose()
+      this.discSet[k].vao.dispose()
+    }
     this.sizeBuffer.dispose()
+    if(this.lineColorBuffer) this.lineColorBuffer.dispose()
   }
 
   //Buffers
