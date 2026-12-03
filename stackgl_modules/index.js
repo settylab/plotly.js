@@ -22077,7 +22077,7 @@ function discFrag(outline) {
   return [
     outline ? '#define OUTLINE' : '',
     'precision highp float;',
-    'uniform float opacity, hardEdge, lineHalf;',
+    'uniform float opacity, hardEdge, lineHalf, a2c;',
     'varying vec4 interpColor;',
     'varying float vA;',
     'varying float vB;',
@@ -22099,7 +22099,7 @@ function discFrag(outline) {
     '#else',
     '  if (cf <= 0.0) discard;',
     '#endif',
-    '  gl_FragColor = c;',
+    '  gl_FragColor = a2c > 0.5 ? c * inversesqrt(max(c.a, 1e-4)) * (c.a > 0.0 ? 1.0 : 0.0) : c;',   // a2c: coverage ~ sqrt(a) from alpha-to-coverage times sqrt(a) from the over blend = a
     '}'
   ].join('\n')
 }
@@ -22384,11 +22384,25 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
   uniforms.unitB          = points.discUnit.b
   uniforms.unitCenter     = [points.discUnit.cx, points.discUnit.cy]
   uniforms.lineHalf       = points._discLineHalf(pixelRatio)
-  uniforms.hardEdge       = (hard || points.discHardEdge) ? 1 : 0
+  // Opaque pass on a multisampled target: alpha-to-coverage plus a premultiplied over blend gives smooth edges; blending
+  // over an opaque sample keeps alpha 1, so overlapping discs leave no seams. Otherwise: hard alpha-1 edge.
+  var a2c = !!(hard && !pick && points.discA2C !== false && gl.getParameter(gl.SAMPLES) > 0)
+  uniforms.hardEdge       = (hard && !a2c || points.discHardEdge) ? 1 : 0
+  uniforms.a2c            = a2c ? 1 : 0
+  if(a2c) {
+    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+  }
 
   set.vao.bind()
   set.vao.draw(gl.POINTS, points.vertexCount)
   set.vao.unbind()
+  if(a2c) {
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.disable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+  }
 }
 
 function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw) {
