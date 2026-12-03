@@ -133,6 +133,20 @@ module.exports = {
     yaxis: gl3dAxisAttrs,
     zaxis: gl3dAxisAttrs,
 
+    markerrender: {
+        valType: 'enumerated',
+        values: ['auto', 'disc', 'glyph'],
+        dflt: 'auto',
+        editType: 'plot',
+        description: [
+            'Determines how circle markers of *scatter3d* traces are drawn.',
+            '*glyph* draws each marker from a vectorised glyph mesh (about 100 vertices per point).',
+            '*disc* draws it as a single point sprite with a round cutout (one vertex per point),',
+            'which needs far less memory and draws much faster.',
+            '*auto* uses *disc* where it is supported and falls back to *glyph* otherwise',
+            '(other symbols, a marker outline, projections on the axes, or a marker larger than the GPU point size limit).'
+        ].join(' ')
+    },
     dragmode: {
         valType: 'enumerated',
         values: ['orbit', 'turntable', 'zoom', 'pan', false],
