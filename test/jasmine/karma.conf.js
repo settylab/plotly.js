@@ -268,6 +268,8 @@ func.defaultConfig = {
             rules: webpackConfig.module.rules
         },
         resolve: {
+            // AnnZarro: the vendored regl-scatter2d (webpack.config.js)
+            alias: webpackConfig.resolve.alias,
             fallback: {
                 stream: require.resolve('stream-browserify')
             }
