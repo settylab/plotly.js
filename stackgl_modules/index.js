@@ -23115,7 +23115,7 @@ proto._discBlocker = function(options) {
   if(angles && (!isArrayOrTypedArray(angles) || angles.length)) return 'marker angle'
   var al = options.alignment
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
-  var kind = discKind(options.glyph, options.position.length)
+  var kind = discKind(options.glyph, positionCount(options.position))
   if(!kind) return 'symbol is not circle or circle-open'
   if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color) &&
      !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
@@ -23184,11 +23184,140 @@ proto._discSetup = function(kind, outline) {
   }
 }
 
+// Whether a sprite of this marker size (device pixels, +2 for the antialiasing margin) fits the driver's point size cap
+proto._discSizeFits = function(maxSize) {
+  var gl = this.gl
+  var range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)
+  this.pointSizeRange = [range[0], range[1]]
+  this.lineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)
+  var maxPx = 2 * (maxSize * this.discUnit.b * this.pixelRatio * Math.max(1, this.highlightScale || 1) +
+                   this._discLineHalf(this.pixelRatio) + 1)
+  if(maxPx > range[1]) {
+    this.discBlocker = 'marker size ' + maxPx.toFixed(0) + ' px exceeds point size cap ' + range[1]
+    return false
+  }
+  return true
+}
+
+// AnnZarro: positions given as one flat Float32Array (x, y, z per point)
+function isFlatPositions(points) {
+  return !!points && ArrayBuffer.isView(points)
+}
+function positionCount(points) {
+  return isFlatPositions(points) ? Math.floor(points.length / 3) : points.length
+}
+function unflattenPositions(flat) {
+  var n = positionCount(flat)
+  var out = new Array(n)
+  for(var i = 0; i < n; ++i) out[i] = [flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]]
+  out.bounds = flat.bounds
+  return out
+}
+
+// AnnZarro: one colour, one size or no pick ids for every point of a trace are
+// drawn from constant vertex attributes instead of per-point buffers (16, 4
+// and 4 bytes a point); the values are the same floats the buffers held
+proto._discConstAttrs = function(gl) {
+  var c = this.discConst
+  if(c && c.color) {
+    gl.disableVertexAttribArray(1)
+    gl.vertexAttrib4f(1, c.color[0], c.color[1], c.color[2], c.color[3])
+  } else gl.enableVertexAttribArray(1)
+  if(c && c.size !== null) {
+    gl.disableVertexAttribArray(2)
+    gl.vertexAttrib1f(2, c.size)
+  } else gl.enableVertexAttribArray(2)
+  if(c && c.noPick) {
+    // the "no highlight" id: hover is off for this trace, so it is never picked
+    gl.disableVertexAttribArray(3)
+    gl.vertexAttrib4f(3, 1, 1, 1, 1)
+  } else gl.enableVertexAttribArray(3)
+}
+
+// AnnZarro: the disc path for flat positions with one colour and one size:
+// the positions are uploaded as given when every point is finite
+proto._updateDiscFlat = function(options, points, n, outline) {
+  var colors = options.color
+  var sizes = options.size
+  var color = [0, 0, 0, 1]
+  if(isArrayOrTypedArray(colors)) {
+    if(colors.length === 3) { color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2] }
+    else if(colors.length === 4) {
+      color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2]; color[3] = colors[3]
+      if(!this.hasAlpha && colors[3] < 1) this.hasAlpha = true
+    }
+  }
+  var size = sizes ? +sizes : 12
+  var pick = options.pick !== false
+
+  var lowerBound = [ Infinity, Infinity, Infinity]
+  var upperBound = [-Infinity,-Infinity,-Infinity]
+  var finite = true
+  for(var i = 0; i < n; ++i) {
+    var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
+    if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) { finite = false; continue }   // NaN or infinite
+    if(x0 < lowerBound[0]) lowerBound[0] = x0
+    if(x0 > upperBound[0]) upperBound[0] = x0
+    if(x1 < lowerBound[1]) lowerBound[1] = x1
+    if(x1 > upperBound[1]) upperBound[1] = x1
+    if(x2 < lowerBound[2]) lowerBound[2] = x2
+    if(x2 > upperBound[2]) upperBound[2] = x2
+  }
+
+  var m = n
+  var positionArray = null
+  var idArray = null
+  if(!finite) {
+    // drop the points that are not finite, as the per-point path does; ids keep the original index
+    positionArray = pool.mallocFloat(3 * n)
+    if(pick) idArray = pool.mallocUint32(n)
+    m = 0
+    for(var i = 0; i < n; ++i) {
+      var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
+      if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) continue
+      positionArray[3 * m] = x0; positionArray[3 * m + 1] = x1; positionArray[3 * m + 2] = x2
+      if(idArray) idArray[m] = i
+      m += 1
+    }
+  } else if(pick) {
+    idArray = pool.mallocUint32(n)
+    for(var i = 0; i < n; ++i) idArray[i] = i
+  }
+
+  // bounds from the doubles the positions were rounded from, when the caller kept them (scatter3d convert)
+  this.bounds = points.bounds || [lowerBound, upperBound]
+  this.points = pick ? points : null   // a trace that is never picked does not keep its positions
+  this.pointCount = n
+  this.vertexCount = m
+  this.lineVertexCount = 0
+  this.discConst = {color: color, size: size, noPick: !pick}
+
+  this.pointBuffer.update(positionArray ? positionArray.subarray(0, 3 * m) : points)
+  this.colorBuffer.update(1)
+  this.sizeBuffer.update(1)
+  if(idArray) this.idBuffer.update(idArray.subarray(0, m))
+  else this.idBuffer.update(1)
+  if(outline) {
+    var lc = options.lineColor, lca = new Float32Array(4 * m), l = [0, 0, 0, 1]
+    if(isArrayOrTypedArray(lc) && (lc.length === 3 || lc.length === 4)) {
+      l[0] = lc[0]; l[1] = lc[1]; l[2] = lc[2]; l[3] = lc.length === 4 ? lc[3] : 1
+      if(!this.hasAlpha && l[3] < 1) this.hasAlpha = true
+    }
+    for(var i = 0; i < m; ++i) { lca[4 * i] = l[0]; lca[4 * i + 1] = l[1]; lca[4 * i + 2] = l[2]; lca[4 * i + 3] = l[3] }
+    this.lineColorBuffer.update(lca)
+  } else if(this.lineColorBuffer) this.lineColorBuffer.update(1)
+  this.glyphBuffer.update(1)
+
+  if(positionArray) pool.free(positionArray)
+  if(idArray) pool.free(idArray)
+  return true
+}
+
 // Fill the disc buffers, 1 vertex per point. Returns false if the disc path cannot be used.
 proto._updateDisc = function(options) {
   var gl = this.gl
   var points = options.position
-  var n = points.length
+  var n = positionCount(points)
   var kind = discKind(options.glyph, n)
   var outline = this.lineWidth > 0
   try {
@@ -23196,6 +23325,18 @@ proto._updateDisc = function(options) {
   } catch(e) {
     this.discBlocker = 'disc shader failed: ' + e
     return false
+  }
+
+  if(isFlatPositions(points)) {
+    var fc = options.color
+    var flc = options.lineColor
+    var perPoint = (isArrayOrTypedArray(fc) && isArrayOrTypedArray(fc[0])) || isArrayOrTypedArray(options.size) ||
+                   (outline && isArrayOrTypedArray(flc) && isArrayOrTypedArray(flc[0]))
+    if(!perPoint) {
+      if(!this._discSizeFits(options.size ? +options.size : 12)) return false
+      return this._updateDiscFlat(options, points, n, outline)
+    }
+    points = unflattenPositions(points)
   }
 
   var colors = options.color
@@ -23280,13 +23421,7 @@ proto._updateDisc = function(options) {
   }
 
   // Largest sprite in device pixels (+2 for the antialiasing margin) against the driver's point size cap
-  var range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)
-  this.pointSizeRange = [range[0], range[1]]
-  this.lineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)
-  var maxPx = 2 * (maxSize * this.discUnit.b * this.pixelRatio * Math.max(1, this.highlightScale || 1) +
-                   this._discLineHalf(this.pixelRatio) + 1)
-  if(maxPx > range[1]) {
-    this.discBlocker = 'marker size ' + maxPx.toFixed(0) + ' px exceeds point size cap ' + range[1]
+  if(!this._discSizeFits(maxSize)) {
     pool.free(positionArray)
     pool.free(colorArray)
     pool.free(sizeArray)
@@ -23295,11 +23430,12 @@ proto._updateDisc = function(options) {
     return false
   }
 
-  this.bounds = [lowerBound, upperBound]
+  this.bounds = points.bounds || [lowerBound, upperBound]
   this.points = points
   this.pointCount = n
   this.vertexCount = m
   this.lineVertexCount = 0
+  this.discConst = null
 
   this.pointBuffer.update(positionArray.subarray(0, 3 * m))
   this.colorBuffer.update(colorArray.subarray(0, 4 * m))
@@ -23370,6 +23506,7 @@ function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {
   }
 
   set.vao.bind()
+  points._discConstAttrs(gl)
   set.vao.draw(gl.POINTS, points.vertexCount)
   if(rimPass) {
     uniforms.rim = 1
@@ -23517,10 +23654,18 @@ proto.pick = function(selected) {
     return null
   }
 
+  if(!this.points) return null
+
   //Unpack result
-  var coord = this.points[x]
   var result = this._selectResult
   result.index = x
+  if(isFlatPositions(this.points)) {
+    for(var i=0; i<3; ++i) {
+      result.position[i] = result.dataCoordinate[i] = this.points[3 * x + i]
+    }
+    return result
+  }
+  var coord = this.points[x]
   for(var i=0; i<3; ++i) {
     result.position[i] = result.dataCoordinate[i] = coord[i]
   }
@@ -23668,6 +23813,8 @@ proto.update = function(options) {
   }
   if(this.sizeBuffer) this.sizeBuffer.update(1) // release the disc buffers while glyphs are in use
   if(this.lineColorBuffer) this.lineColorBuffer.update(1)
+  this.discConst = null
+  if(isFlatPositions(points)) points = unflattenPositions(points)
 
   //Text font
   var font = {
@@ -23958,7 +24105,7 @@ proto.update = function(options) {
   }
 
   //Update bounds
-  this.bounds = [lowerBound, upperBound]
+  this.bounds = points.bounds || [lowerBound, upperBound]
 
   //Save points
   this.points = points

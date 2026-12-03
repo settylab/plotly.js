@@ -520,6 +520,21 @@ function computeTraceBounds(scene, trace, bounds) {
         if(!Lib.isArrayOrTypedArray(coords)) {
             bounds[0][d] = Math.min(bounds[0][d], 0);
             bounds[1][d] = Math.max(bounds[1][d], len - 1);
+        } else if(Lib.isTypedArray(coords) && ax.type === 'linear') {
+            // AnnZarro: numbers on a linear axis need no conversion (d2l keeps
+            // finite numbers as they are and drops the rest)
+            var lo = bounds[0][d];
+            var hi = bounds[1][d];
+            var n = len || coords.length;
+            for(var k = 0; k < n; k++) {
+                var c = coords[k];
+                if(c - c === 0) {
+                    if(c < lo) lo = c;
+                    if(c > hi) hi = c;
+                }
+            }
+            bounds[0][d] = lo;
+            bounds[1][d] = hi;
         } else {
             var v;
 

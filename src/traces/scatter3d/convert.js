@@ -196,6 +196,50 @@ function formatParam(paramIn, len, calculate, dflt, extraFn) {
 }
 
 
+// AnnZarro: the positions of a markers-only trace whose x, y and z are typed
+// arrays on linear axes, as one Float32Array (scaled like the per-point path:
+// the same float32 values), or null for any other trace
+function flatPositions(data, sceneLayout, scaleFactor, x, y, z, len) {
+    if(!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return null;
+    if(sceneLayout.xaxis.type !== 'linear' || sceneLayout.yaxis.type !== 'linear' ||
+        sceneLayout.zaxis.type !== 'linear') return null;
+    if(data.mode !== 'markers') return null;
+    if(data.surfaceaxis !== undefined && data.surfaceaxis >= 0) return null;
+    var e = ['error_x', 'error_y', 'error_z'];
+    for(var k = 0; k < 3; k++) if(data[e[k]] && data[e[k]].visible) return null;
+    if(data.projection) {
+        var p = data.projection;
+        if((p.x && p.x.show) || (p.y && p.y.show) || (p.z && p.z.show)) return null;
+    }
+    if(y.length < len || z.length < len) return null;
+
+    var sx = scaleFactor[0];
+    var sy = scaleFactor[1];
+    var sz = scaleFactor[2];
+    var out = new Float32Array(3 * len);
+    // the bounds of the finite points, from the same doubles as the per-point path
+    var lo = [Infinity, Infinity, Infinity];
+    var hi = [-Infinity, -Infinity, -Infinity];
+    for(var i = 0; i < len; i++) {
+        var a = x[i] * sx;
+        var b = y[i] * sy;
+        var c = z[i] * sz;
+        out[3 * i] = a;
+        out[3 * i + 1] = b;
+        out[3 * i + 2] = c;
+        if(a - a === 0 && b - b === 0 && c - c === 0) {
+            if(a < lo[0]) lo[0] = a;
+            if(a > hi[0]) hi[0] = a;
+            if(b < lo[1]) lo[1] = b;
+            if(b > hi[1]) hi[1] = b;
+            if(c < lo[2]) lo[2] = c;
+            if(c > hi[2]) hi[2] = c;
+        }
+    }
+    out.bounds = [lo, hi];
+    return out;
+}
+
 function convertPlotlyOptions(scene, data) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
@@ -216,18 +260,29 @@ function convertPlotlyOptions(scene, data) {
     var params, i;
     var text;
 
-    // Convert points
-    for(i = 0; i < len; i++) {
-        // sanitize numbers and apply transforms based on axes.type
-        xc = xaxis.d2l(x[i], 0, xcalendar) * scaleFactor[0];
-        yc = yaxis.d2l(y[i], 0, ycalendar) * scaleFactor[1];
-        zc = zaxis.d2l(z[i], 0, zcalendar) * scaleFactor[2];
+    // AnnZarro: typed x, y and z of a markers-only trace on linear axes give
+    // one flat Float32Array of positions (x, y, z per point), not one small
+    // array per point; the disc path uploads it as is
+    var flat = flatPositions(data, sceneLayout, scaleFactor, x, y, z, len);
+    if(flat) {
+        points = flat;
+    } else {
+        // Convert points
+        for(i = 0; i < len; i++) {
+            // sanitize numbers and apply transforms based on axes.type
+            xc = xaxis.d2l(x[i], 0, xcalendar) * scaleFactor[0];
+            yc = yaxis.d2l(y[i], 0, ycalendar) * scaleFactor[1];
+            zc = zaxis.d2l(z[i], 0, zcalendar) * scaleFactor[2];
 
-        points[i] = [xc, yc, zc];
+            points[i] = [xc, yc, zc];
+        }
     }
 
     // convert text
-    if(Array.isArray(data.text)) {
+    if(flat && !Lib.isArrayOrTypedArray(data.text)) {
+        // AnnZarro: markers only, so one text for all points needs no array
+        text = data.text;
+    } else if(Array.isArray(data.text)) {
         text = data.text;
     } else if(Lib.isTypedArray(data.text)) {
         text = Array.from(data.text);
@@ -380,8 +435,8 @@ proto.update = function(data) {
     this.color = arrayToColor(options.scatterColor) ||
                  arrayToColor(options.lineColor);
 
-    // Save data points
-    this.dataPoints = options.position;
+    // Save data points (AnnZarro: not the flat positions of a trace that is never picked)
+    this.dataPoints = (Lib.isTypedArray(options.position) && data.hoverinfo === 'skip') ? [] : options.position;
 
     lineOptions = {
         gl: this.scene.glplot.gl,
@@ -420,6 +475,8 @@ proto.update = function(data) {
         opacity: scatterOpacity,
         orthographic: true,
         markerRender: this.scene.fullSceneLayout.markerrender,
+        // AnnZarro: a trace that is never picked (hoverinfo 'skip') needs no pick ids
+        pick: data.hoverinfo !== 'skip',
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
