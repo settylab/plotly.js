@@ -22092,7 +22092,8 @@ function discFrag(outline) {
     '  if (interpColor.a * opacity == 0.) cf = 0.;',
     '  vec4 c = interpColor * (opacity * cf);',
     '#ifdef OUTLINE',
-    '  float cl = hardEdge > 0.5 ? step(abs(d - vB), lineHalf) : clamp(lineHalf - abs(d - vB) + 0.5, 0.0, 1.0);',
+    '  float e = min(abs(d - vB), vA < 0.0 ? 1e6 : abs(d - vA));',   // outer edge, plus the inner edge of a ring
+    '  float cl = hardEdge > 0.5 ? step(e, lineHalf) : clamp(lineHalf - e + 0.5, 0.0, 1.0);',
     '  c = c * (1.0 - cl) + interpLine * (opacity * cl);',
     '  if (cf + cl <= 0.0) discard;',
     '#else',
@@ -22112,7 +22113,7 @@ var DISC_PICK_FRAG = [
   'varying float vHalf;',
   'void main() {',
   '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
-  '  if (d > vB + lineHalf || d < vA) discard;',
+  '  if (d > vB + lineHalf || d < (vA < 0.0 ? vA : vA - lineHalf)) discard;',
   '  gl_FragColor = vec4(pickGroup, pickId.bgr);',
   '}'
 ].join('\n')
@@ -22154,7 +22155,6 @@ proto._discBlocker = function(options) {
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
   var kind = discKind(options.glyph, options.position.length)
   if(!kind) return 'symbol is not circle or circle-open'
-  if(kind === 'open' && this.lineWidth > 0) return 'circle-open with marker outline'
   if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color) &&
      !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
   return ''
@@ -22228,7 +22228,7 @@ proto._updateDisc = function(options) {
   var points = options.position
   var n = points.length
   var kind = discKind(options.glyph, n)
-  var outline = kind === 'fill' && this.lineWidth > 0
+  var outline = this.lineWidth > 0
   try {
     this._discSetup(kind, outline)
   } catch(e) {
