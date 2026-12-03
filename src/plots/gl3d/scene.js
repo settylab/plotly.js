@@ -1111,8 +1111,11 @@ proto.toImage = function(format) {
     if(!format) format = 'png';
     if(scene.staticMode) scene.container.appendChild(STATIC_CANVAS);
 
-    // Force redraw
+    // Force redraw. Disc markers take a slower, smoother edge path on targets without multisampling.
+    var exportObjs = scene.glplot.objects;
+    for(var oi = 0; oi < exportObjs.length; oi++) exportObjs[oi].discExport = true;
     scene.glplot.redraw();
+    for(var oj = 0; oj < exportObjs.length; oj++) exportObjs[oj].discExport = false;
 
     // Grab context and yank out pixels
     var gl = scene.glplot.gl;
