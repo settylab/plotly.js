@@ -69,30 +69,43 @@ describe('scattergl typed positions', function() {
     it('reuses positions and GPU buffers across moveTraces and restyle', function(done) {
         var a = [f32(500, 5), f32(500, 6)];
         var b = [f32(500, 7), f32(500, 8)];
-        var posA, posB, groupA;
+        var posA, posB;
+        var uploads = [];
+        var bd = WebGLRenderingContext.prototype.bufferData;
+        spyOn(WebGLRenderingContext.prototype, 'bufferData').and.callFake(function(t, d) {
+            if(d && d.byteLength !== undefined) uploads.push(d.byteLength);
+            return bd.apply(this, arguments);
+        });
+        // the position buffers of these traces hold 500 points x 8 bytes
+        function positionUploads() {
+            return uploads.filter(function(n) { return n >= 4000; }).length;
+        }
         Plotly.newPlot(gd, [trace(a[0], a[1]), trace(b[0], b[1])])
         .then(function() {
+            expect(positionUploads()).toBeGreaterThan(0);
             posA = stash(0).positions;
             posB = stash(1).positions;
-            groupA = groups()[0];
+            uploads = [];
             return Plotly.moveTraces(gd, [0], [1]);
         })
         .then(function() {
             expect(stash(1).positions).toBe(posA);
             expect(stash(0).positions).toBe(posB);
-            expect(groups()[1]).toBe(groupA);
-            expect(groups()[1].positions).toBe(posA);
+            expect(positionUploads()).toBe(0);
+            uploads = [];
             return Plotly.restyle(gd, {'marker.color': 'red'}, [1]);
         })
         .then(function() {
             expect(stash(1).positions).toBe(posA);
-            expect(groups()[1]).toBe(groupA);
-            // new data arrays: new positions
+            expect(positionUploads()).toBe(0);
+            uploads = [];
+            // new data arrays: new positions, uploaded
             return Plotly.restyle(gd, {x: [f32(500, 9)]}, [1]);
         })
         .then(function() {
             expect(stash(1).positions).not.toBe(posA);
             expect(stash(1).positions[0]).toBe(gd.data[1].x[0]);
+            expect(positionUploads()).toBe(1);
         })
         .then(done, done.fail);
     });

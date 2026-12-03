@@ -424,7 +424,9 @@ describe('end-to-end scattergl tests', function() {
                 [1, 0, 0, 1]
             ]);
 
-            expect(opts.positions)
+            // AnnZarro: Float32 x and y of a markers-only trace give Float32 positions
+            expect(opts.positions instanceof Float32Array).toBe(true);
+            expect(Array.from(opts.positions))
                 .toBeCloseToArray([1, 1, 2, 2, 3, 1]);
         })
         .then(done, done.fail);
