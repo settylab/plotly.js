@@ -23117,16 +23117,17 @@ proto._discBlocker = function(options) {
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
   var kind = discKind(options.glyph, positionCount(options.position))
   if(!kind) return 'symbol is not circle or circle-open'
-  if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color) &&
+  if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color, this.lineWidth > 0) &&
      !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
   return ''
 }
 
-function hasAlphaColors(colors) {
+// AnnZarro: with skipZero, an alpha of exactly 0 does not count (a fill that draws nothing under an outline)
+function hasAlphaColors(colors, skipZero) {
   if(!isArrayOrTypedArray(colors)) return false
-  if(!isArrayOrTypedArray(colors[0])) return colors.length === 4 && colors[3] < 1
+  if(!isArrayOrTypedArray(colors[0])) return colors.length === 4 && colors[3] < 1 && !(skipZero && colors[3] === 0)
   for(var i = 0; i < colors.length; ++i) {
-    if(colors[i].length === 4 && colors[i][3] < 1) return true
+    if(colors[i].length === 4 && colors[i][3] < 1 && !(skipZero && colors[i][3] === 0)) return true
   }
   return false
 }
@@ -23244,7 +23245,7 @@ proto._updateDiscFlat = function(options, points, n, outline) {
     if(colors.length === 3) { color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2] }
     else if(colors.length === 4) {
       color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2]; color[3] = colors[3]
-      if(!this.hasAlpha && colors[3] < 1) this.hasAlpha = true
+      if(!this.hasAlpha && colors[3] < 1 && !(colors[3] === 0 && outline)) this.hasAlpha = true
     }
   }
   var size = sizes ? +sizes : 12
@@ -23375,7 +23376,7 @@ proto._updateDisc = function(options) {
         color[0] = c[0]; color[1] = c[1]; color[2] = c[2]; color[3] = 1
       } else if(c.length === 4) {
         color[0] = c[0]; color[1] = c[1]; color[2] = c[2]; color[3] = c[3]
-        if(!this.hasAlpha && c[3] < 1) this.hasAlpha = true
+        if(!this.hasAlpha && c[3] < 1 && !(c[3] === 0 && outline)) this.hasAlpha = true
       }
     } else {
       color[0] = color[1] = color[2] = 0
@@ -23454,10 +23455,12 @@ proto._updateDisc = function(options) {
 }
 
 // Half width in device pixels of the edge ring: marker.line.width as today's gl.lineWidth, which the driver clamps
+// AnnZarro: the disc outline is drawn in the fragment shader, not with GL lines, so the requested width is used
+// as is; ALIASED_LINE_WIDTH_RANGE (1 to 1 in Chrome/ANGLE) only limits the glyph path. _discSizeFits checks the
+// sprite, outline included, against the point size cap.
 proto._discLineHalf = function(pixelRatio) {
   if(!this.discOutline) return 0
-  var r = this.lineWidthRange || [1, 1]
-  return 0.5 * Math.max(r[0], Math.min(r[1], this.lineWidth * pixelRatio))
+  return 0.5 * this.lineWidth * pixelRatio
 }
 
 function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {

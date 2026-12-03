@@ -226,3 +226,53 @@ describe('scatter3d flat typed positions', function() {
         .then(done, done.fail);
     });
 });
+
+describe('scatter3d disc outline', function() {
+    var gd;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function point(marker) {
+        return {type: 'scatter3d', mode: 'markers', x: [0], y: [0], z: [0], marker: marker};
+    }
+    function obj() { return gd._fullLayout.scene._scene.traces[gd._fullData[0].uid].scatterPlot; }
+
+    it('draws marker.line.width as requested, not clamped to the GL line width range', function(done) {
+        Plotly.newPlot(gd, [point({size: 40, color: 'red', line: {color: 'cyan', width: 6}})])
+        .then(function() {
+            var o = obj();
+            expect(o.discActive).toBe(true);
+            expect(o._discLineHalf(2)).toBe(6);
+            expect(o._discLineHalf(1)).toBe(3);
+            return Plotly.restyle(gd, {'marker.line.width': 0});
+        })
+        .then(function() {
+            expect(obj()._discLineHalf(2)).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('a transparent fill with an opaque outline is an opaque ring', function(done) {
+        Plotly.newPlot(gd, [point({size: 40, color: 'rgba(0,0,0,0)', line: {color: 'cyan', width: 2}})])
+        .then(function() {
+            var o = obj();
+            expect(o.discActive).toBe(true);
+            expect(o.hasAlpha).toBe(false);
+            // without an outline the transparent fill still counts as transparent
+            return Plotly.restyle(gd, {'marker.line.width': 0});
+        })
+        .then(function() {
+            expect(obj().hasAlpha).toBe(true);
+            // a half-transparent fill keeps the trace transparent
+            return Plotly.restyle(gd, {'marker.color': 'rgba(255,0,0,0.5)', 'marker.line.width': 2});
+        })
+        .then(function() {
+            expect(obj().hasAlpha).toBe(true);
+        })
+        .then(done, done.fail);
+    });
+});
