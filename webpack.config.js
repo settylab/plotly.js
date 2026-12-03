@@ -53,6 +53,11 @@ module.exports = {
         }]
     },
     resolve: {
+        alias: {
+            // AnnZarro: regl-scatter2d 3.3.1 with the fork's patches
+            // (vendor/regl-scatter2d/README.md); also used by regl-splom
+            'regl-scatter2d$': path.resolve(__dirname, 'vendor/regl-scatter2d/bundle.js')
+        },
         fallback: {
             stream: require.resolve('stream-browserify')
         }
