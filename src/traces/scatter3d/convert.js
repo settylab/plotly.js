@@ -419,6 +419,7 @@ proto.update = function(data) {
         glyph: options.scatterMarker,
         opacity: scatterOpacity,
         orthographic: true,
+        markerRender: this.scene.fullSceneLayout.markerrender,
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
