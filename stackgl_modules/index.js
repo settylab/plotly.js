@@ -22531,6 +22531,8 @@ function oitFragSrc(o) {
   }
   s += '  float f = (-oitZ - oitMap.x) * oitMap.y;\n'
   if(o.pass === 0) {
+    // discs: faint antialiasing edge fragments must not set the anchor (reference depth only)
+    if(o.disc) s += '  if (araw < 0.5 * interpColor.a * opacity) discard;\n'
     s += '  gl_FragColor = vec4(f, f, f, f);\n}\n'
     return s
   }
