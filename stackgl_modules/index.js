@@ -22103,7 +22103,7 @@ function discFrag(outline) {
     '    if (rim < 0.5 && c.a < 0.999) discard;',   // pass 0: fully covered pixels only (opaque cores, depth written)
     '    if (rim > 0.5 && (c.a >= 0.999 || c.a <= 0.0)) discard;',   // pass 1: partial-coverage rim pixels, blended over
     '  }',
-    '  gl_FragColor = a2c > 0.5 ? c * inversesqrt(max(c.a, 1e-4)) * (c.a > 0.0 ? 1.0 : 0.0) : c;',   // a2c: coverage ~ sqrt(a) from alpha-to-coverage times sqrt(a) from the over blend = a
+    '  gl_FragColor = a2c > 0.5 ? vec4(c.rgb / max(c.a, 1e-4), c.a) : c;',   // pure a2c: full colour, alpha = coverage (alpha channel is masked)
     '}'
   ].join('\n')
 }
@@ -22388,20 +22388,25 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
   uniforms.unitB          = points.discUnit.b
   uniforms.unitCenter     = [points.discUnit.cx, points.discUnit.cy]
   uniforms.lineHalf       = points._discLineHalf(pixelRatio)
-  // Opaque pass on a multisampled target: alpha-to-coverage plus a premultiplied over blend gives smooth edges; blending
-  // over an opaque sample keeps alpha 1, so overlapping discs leave no seams. Otherwise: hard alpha-1 edge.
-  var a2c = !!(hard && !pick && points.discA2C !== false && gl.getParameter(gl.SAMPLES) > 0)
-  uniforms.hardEdge       = (hard && !a2c || points.discHardEdge) ? 1 : 0
+  // Opaque pass, soft edges, in order of preference:
+  //  1. Multisampled target and an opaque clear alpha: pure alpha-to-coverage. Full colour, blending off, alpha written as
+  //     coverage only (the alpha channel is masked off, it stays 1). Every sample is either fully this disc (with depth) or
+  //     untouched, so the result does not depend on draw order, exactly like MSAA of the glyph meshes.
+  //  2. Transparent canvas (the plotly default scene background) or an export: hard cores with depth write, then the
+  //     antialiased rim blended over (premultiplied) with the depth test and no depth write. This doubles the draw cost, so
+  //     interactive draws only use it when points.discRimScreen is set; otherwise they keep the hard alpha-1 edge.
+  var samples = hard && !pick ? gl.getParameter(gl.SAMPLES) : 0
+  var clearAlpha = hard && !pick ? gl.getParameter(gl.COLOR_CLEAR_VALUE)[3] : 0
+  var a2c = !!(hard && !pick && points.discA2C !== false && samples > 0 && clearAlpha >= 0.999)
+  var rimPass = !!(hard && !pick && !a2c && !points.discHardEdge &&
+                   (points.discExport || (points.discRimScreen === true && samples > 0)))
+  uniforms.hardEdge       = (hard && !a2c && !rimPass || points.discHardEdge) ? 1 : 0
   uniforms.a2c            = a2c ? 1 : 0
-  // Export on a target without multisampling: opaque cores first (depth written), then the antialiased rim
-  // blended over with depth test and no depth write. Only used by toImage (points.discExport), never interactively.
-  var rimPass = !!(hard && !pick && !a2c && points.discExport && !points.discHardEdge)
-  if(rimPass) uniforms.hardEdge = 0
-  uniforms.rim = rimPass ? 0 : -1
+  uniforms.rim            = rimPass ? 0 : -1
   if(a2c) {
     gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
-    gl.enable(gl.BLEND)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.disable(gl.BLEND)
+    gl.colorMask(true, true, true, false)
   }
 
   set.vao.bind()
@@ -22418,8 +22423,7 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
   set.vao.unbind()
   if(a2c) {
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
-    gl.disable(gl.BLEND)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.colorMask(true, true, true, true)
   }
 }
 
