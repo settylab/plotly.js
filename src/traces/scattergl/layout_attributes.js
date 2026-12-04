@@ -51,6 +51,20 @@ module.exports = {
                 'does not wait for the whole of it. 0 draws it in one part.'
             ].join(' ')
         },
+        edits: {
+            valType: 'enumerated',
+            values: ['hold', 'preview'],
+            dflt: 'hold',
+            editType: 'none',
+            description: [
+                'What an edit of a fully drawn plot shows until its full picture is drawn, when the ranges,',
+                'the plot area and the size stay as they are.',
+                '*hold* keeps the previous full picture on screen and draws the new one at once, in one draw',
+                '(`plotly_lod` state *stale*).',
+                '*preview* shows a preview first, as a drag does: for edits that follow each other closely,',
+                'as while a slider is dragged.'
+            ].join(' ')
+        },
         editType: 'none'
     }
 };

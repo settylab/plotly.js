@@ -365,7 +365,7 @@ describe('scattergl layout.lod', function() {
         plot(data(), layout(LOD))
         .then(function() {
             // 1751 points, budget 500: every 4th
-            expect(gd._fullLayout.lod).toEqual({minpoints: 1000, budget: 500, maxstride: 64, settle: 30, slice: 5000000});
+            expect(gd._fullLayout.lod).toEqual({minpoints: 1000, budget: 500, maxstride: 64, settle: 30, slice: 5000000, edits: 'hold'});
             expect(scene().lod.state).toBe('preview');
             expect(scene().lod.stride).toBe(4);
             expect(scene().lod.total).toBe(1751);
@@ -702,6 +702,165 @@ describe('scattergl layout.lod', function() {
         })
         .then(function() {
             expect(timer.begun).toBe(3);
+        })
+        .then(done, done.fail);
+    });
+
+    // an edit of a fully drawn plot
+    it('holds the full picture through an edit: stale, then full, never a preview', function(done) {
+        var log, timer, full;
+        plot(data(), layout(PARTS))
+        .then(function() { return when('full'); })
+        .then(function() {
+            events.length = 0;
+            timer = fakeTimer();
+            log = watch(gd);
+            return Plotly.restyle(gd, {'marker.color': 'black'}, [0]);
+        })
+        .then(function() {
+            // the new full picture is drawn at once, in one draw, on the hidden canvas
+            expect(scene().lod.state).toBe('stale');
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 501, 250]);
+            expect(log.elements.length).toBe(0);
+            expect(canvas().style.visibility).toBe('hidden');
+            expect(cover().style.display).toBe('');
+            expect(events[0]).toEqual({subplot: 'xy', state: 'stale', stride: 4, shown: 1751, total: 1751, reason: 'plot'});
+            return wait(100);
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('stale');
+            // a second edit during the hold: still held, drawn again, no event
+            log.reset();
+            return Plotly.moveTraces(gd, 2, 0);
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('stale');
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([250, 1000, 501]);
+            expect(canvas().style.visibility).toBe('hidden');
+            expect(timer.deleted).toBe(1);
+            timer.available = true;
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['stale:plot', 'full:settle']);
+            expect(canvas().style.visibility).toBe('');
+            expect(cover().style.display).toBe('none');
+            timer.restore();
+            log.restore();
+            full = pixels();
+            return Plotly.relayout(gd, {'lod.minpoints': 0});
+        })
+        .then(function() {
+            clear();
+            scene().draw();
+            expect(differ(full, pixels())).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('holds for setHidden, previews for another view, and a view change ends a hold', function(done) {
+        var log, timer;
+        plot(data(), layout(PARTS))
+        .then(function() { return when('full'); })
+        .then(function() {
+            events.length = 0;
+            timer = fakeTimer();
+            log = watch(gd);
+            // 1250 visible points: every 4th
+            scene().setHidden({1: true});
+            expect(scene().lod.state).toBe('stale');
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 250]);
+            expect(canvas().style.visibility).toBe('hidden');
+
+            // a zoom during the hold: the copy goes, a preview is drawn
+            log.reset();
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            expect(log.elements.map(function(e) { return e[1]; })).toEqual([250, 63]);
+            expect(canvas().style.visibility).toBe('');
+            expect(cover().style.display).toBe('none');
+            timer.available = true;
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['stale:plot', 'preview:plot', 'full:settle']);
+            // a drag of a fully drawn plot previews
+            events.length = 0;
+            scene().update({range: [0.1, 0.1, 0.5, 0.5]});
+            require('../../../src/lib/clear_gl_canvases')(gd);
+            scene().draw();
+            expect(scene().lod.state).toBe('preview');
+            expect(canvas().style.visibility).toBe('');
+            expect(events[0].reason).toBe('range');
+            return when('full');
+        })
+        .then(function() {
+            // a clear that no draw follows: the copy does not stay
+            require('../../../src/lib/clear_gl_canvases')(gd);
+            expect(canvas().style.visibility).toBe('hidden');
+            return wait(30);
+        })
+        .then(function() {
+            expect(canvas().style.visibility).toBe('');
+            expect(cover().style.display).toBe('none');
+            timer.restore();
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('previews an edit with edits: preview, and holds again with edits: hold', function(done) {
+        var log;
+        var lod = {minpoints: 1000, budget: 500, settle: 40, slice: 400, edits: 'preview'};
+        plot(data(), layout(lod))
+        .then(function() { return when('full'); })
+        .then(function() {
+            events.length = 0;
+            log = watch(gd);
+            return Plotly.restyle(gd, {'marker.color': 'black'}, [0]);
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            expect(log.elements.length).toBe(3);
+            expect(canvas().style.visibility).toBe('');
+            return when('full');
+        })
+        .then(function() {
+            log.reset();
+            return Plotly.relayout(gd, {'lod.edits': 'hold'});
+        })
+        .then(function() {
+            // setting it draws nothing
+            expect(log.arrays.length + log.elements.length).toBe(0);
+            expect(gd._fullLayout.lod.edits).toBe('hold');
+            return Plotly.restyle(gd, {'marker.color': 'red'}, [0]);
+        })
+        .then(function() {
+            expect(log.elements.length).toBe(0);
+            expect(log.arrays.length).toBe(3);
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['preview:plot', 'full:settle', 'stale:plot', 'full:settle']);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('waits with readPixels for a held edit when there is no timer query', function(done) {
+        plot(data(), layout(PARTS))
+        .then(function() { return when('full'); })
+        .then(function() {
+            events.length = 0;
+            fakeTimer(true);
+            return Plotly.restyle(gd, {'marker.color': 'black'}, [0]);
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('full');
+            expect(states()).toEqual(['stale:plot', 'full:settle']);
+            expect(canvas().style.visibility).toBe('');
         })
         .then(done, done.fail);
     });

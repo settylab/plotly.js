@@ -17,5 +17,6 @@ module.exports = function(layoutIn, layoutOut) {
         coerce('lod.maxstride');
         coerce('lod.settle');
         coerce('lod.slice');
+        coerce('lod.edits');
     }
 };

@@ -1,7 +1,5 @@
 'use strict';
 
-var clearGlCanvases = require('../../lib/clear_gl_canvases');
-
 /*
  * AnnZarro: level of detail at draw time (ANNZARRO_CHANGES.md).
  *
@@ -17,8 +15,15 @@ var clearGlCanvases = require('../../lib/clear_gl_canvases');
  * once per animation frame), so that a draw request in between waits for one
  * part at most; the parts that are left are then dropped.
  *
+ * An edit of a plot that is fully drawn does not preview (unless
+ * `layout.lod.edits` is 'preview'): when the canvas is about to be cleared
+ * (lib/clear_gl_canvases) a copy of the full picture is taken, and if the draw
+ * that follows has the same ranges, plot area and size, that copy stays on
+ * screen while the new full picture is drawn, at once and in one draw; state
+ * 'stale' until the GPU has finished it.
+ *
  * scene.lod = {state, stride, shown, total, settle()}
- *   state: 'off' (every draw is a full draw), 'preview' or 'full'
+ *   state: 'off' (every draw is a full draw), 'preview', 'stale' or 'full'
  *   total: the visible points N; stride: k (0 when off);
  *   shown: the points on screen, about N / k in a preview
  *   settle(): draw the full picture now
@@ -35,6 +40,9 @@ module.exports = function attachLod(gd, subplot, scene) {
     var cover = null;
     var covered = null;
     var ranged = false;
+    var held = null;
+    var heldTimer = null;
+    var view = '';
 
     // the stride for n points: the smallest power of two, at least 2, that brings them within the budget
     function strideFor(n, opts) {
@@ -63,6 +71,21 @@ module.exports = function attachLod(gd, subplot, scene) {
         }
         var n = sc.lodCount(scene.hidden, scene.visibleCount);
         return n > 0 ? n : 0;
+    }
+
+    function clearCanvases() {
+        gd._fullLayout._glcanvas.each(function(d) {
+            if(d.regl) d.regl.clear({color: true, depth: true});
+        });
+    }
+
+    // what decides where the points are on the canvas
+    function viewOf() {
+        var fullLayout = gd._fullLayout;
+        var xa = subplot.xaxis;
+        var ya = subplot.yaxis;
+        return [xa.range[0], xa.range[1], ya.range[0], ya.range[1], xa._offset, xa._length, ya._offset, ya._length,
+            fullLayout.width, fullLayout.height].join();
     }
 
     function set(state, k, n, reason) {
@@ -110,7 +133,17 @@ module.exports = function attachLod(gd, subplot, scene) {
         cover.width = cover.height = 0;
     }
 
-    function endRun() {
+    // nothing pending; what covers the canvas stays
+    function stop() {
+        if(timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+        }
+        if(heldTimer !== null) {
+            clearTimeout(heldTimer);
+            heldTimer = null;
+        }
+        held = null;
         if(frame !== null) {
             window.cancelAnimationFrame(frame);
             frame = null;
@@ -119,15 +152,22 @@ module.exports = function attachLod(gd, subplot, scene) {
             if(run.query) run.ext.deleteQueryEXT(run.query);
             run = null;
         }
+    }
+
+    function endRun() {
+        stop();
         uncover();
     }
 
-    function cancel() {
-        if(timer !== null) {
-            clearTimeout(timer);
-            timer = null;
-        }
-        endRun();
+    var cancel = endRun;
+
+    // whether the GPU has finished what the run's query spans (asked for `ms` at most, should a query never come back)
+    function pending(me, ms) {
+        if(!me.query) return false;
+        if(!me.ext.getQueryObjectEXT(me.query, me.ext.QUERY_RESULT_AVAILABLE_EXT) && Date.now() - me.asked < ms) return true;
+        me.ext.deleteQueryEXT(me.query);
+        me.query = null;
+        return false;
     }
 
     // one part of the full picture; the next when the GPU has finished this one
@@ -135,14 +175,9 @@ module.exports = function attachLod(gd, subplot, scene) {
         var me = run;
         var ext = me.ext;
         frame = null;
-        if(me.query) {
-            // not available yet: ask again in the next frame (for 2 s at most, should a query never come back)
-            if(!ext.getQueryObjectEXT(me.query, ext.QUERY_RESULT_AVAILABLE_EXT) && Date.now() - me.asked < 2000) {
-                frame = window.requestAnimationFrame(step);
-                return;
-            }
-            ext.deleteQueryEXT(me.query);
-            me.query = null;
+        if(pending(me, 2000)) {
+            frame = window.requestAnimationFrame(step);
+            return;
         }
         var gl = me.gl;
         if(ext) {
@@ -172,7 +207,7 @@ module.exports = function attachLod(gd, subplot, scene) {
         timer = null;
         if(!scene.scatter2d) return;
         if(!(opts.slice > 0)) {
-            clearGlCanvases(gd);
+            clearCanvases();
             fullDraw.call(scene);
             set('full', S.stride, S.total, 'settle');
             return;
@@ -180,8 +215,57 @@ module.exports = function attachLod(gd, subplot, scene) {
         var gl = scene.scatter2d.gl;
         run = {g: 0, off: 0, slice: opts.slice, gl: gl, ext: gl.getExtension('EXT_disjoint_timer_query'), query: null, asked: 0};
         coverCanvas();
-        clearGlCanvases(gd);
+        clearCanvases();
         step();
+    }
+
+    // The canvas is about to be cleared (lib/clear_gl_canvases). When it holds the full picture, a copy of it
+    // is shown in its place; scene.draw then decides whether the copy stays (an edit) or goes (another view).
+    S.beforeClear = function() {
+        var opts = gd._fullLayout.lod;
+        if(ranged || !opts || opts.edits === 'preview' || !glCanvas()) return;
+        if(S.state === 'full' && !covered) coverCanvas();
+        else if(S.state !== 'stale' || !covered) return;
+        held = view;
+        // no draw follows the clear: the copy goes
+        if(heldTimer === null) {
+            heldTimer = setTimeout(function() {
+                heldTimer = null;
+                if(held !== null) {
+                    held = null;
+                    if(!run) uncover();
+                }
+            }, 0);
+        }
+    };
+
+    // an edit of a fully drawn plot: the new full picture in one draw, under the copy of the old one
+    function holdDraw(k, n, reason) {
+        var gl = scene.scatter2d.gl;
+        var ext = gl.getExtension('EXT_disjoint_timer_query');
+        var me = run = {ext: ext, query: null, asked: 0};
+        if(ext) {
+            me.query = ext.createQueryEXT();
+            ext.beginQueryEXT(ext.TIME_ELAPSED_EXT, me.query);
+        }
+        fullDraw.call(scene);
+        if(ext) {
+            ext.endQueryEXT(ext.TIME_ELAPSED_EXT);
+            gl.flush();
+            me.asked = Date.now();
+        } else {
+            gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        }
+        set('stale', k, n, reason);
+        (function wait() {
+            frame = null;
+            if(pending(me, 5000)) {
+                frame = window.requestAnimationFrame(wait);
+                return;
+            }
+            endRun();
+            set('full', k, n, 'settle');
+        })();
     }
 
     function contextLost() {
@@ -197,10 +281,19 @@ module.exports = function attachLod(gd, subplot, scene) {
     scene.draw = function() {
         var opts = gd._fullLayout.lod;
         var reason = ranged ? 'range' : 'plot';
+        var was = held;
+        var now = viewOf();
         ranged = false;
-        cancel();
+        stop();
         var n = points(opts);
         var k = n ? strideFor(n, opts) : 0;
+        if(k && was !== null && was === now && reason === 'plot') {
+            view = now;
+            holdDraw(k, n, reason);
+            return;
+        }
+        uncover();
+        view = now;
         if(!k) {
             fullDraw.call(scene);
             set('off', 0, n, reason);
@@ -214,9 +307,9 @@ module.exports = function attachLod(gd, subplot, scene) {
 
     // the full picture now, in one draw
     S.settle = function() {
-        if(S.state !== 'preview') return;
+        if(S.state !== 'preview' && S.state !== 'stale') return;
         cancel();
-        clearGlCanvases(gd);
+        clearCanvases();
         fullDraw.call(scene);
         set('full', S.stride, S.total, 'settle');
     };
