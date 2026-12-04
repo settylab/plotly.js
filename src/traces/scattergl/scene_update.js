@@ -1,6 +1,7 @@
 'use strict';
 
 var Lib = require('../../lib');
+const clearGlCanvases = require('../../lib/clear_gl_canvases');
 
 // make sure scene exists on subplot, return it
 module.exports = function sceneUpdate(gd, subplot) {
@@ -24,7 +25,11 @@ module.exports = function sceneUpdate(gd, subplot) {
         textUnselectedOptions: [],
         // selection batches
         selectBatch: [],
-        unselectBatch: []
+        unselectBatch: [],
+        // Sparse arrays by scene index. If hidden[i] is true, no draw shows the markers of trace i.
+        // visibleCount[i] replaces the point count of trace i where a caller counts visible points.
+        hidden: [],
+        visibleCount: []
     };
 
     // regl- component stubs, initialized in dirty plot call
@@ -85,7 +90,7 @@ module.exports = function sceneUpdate(gd, subplot) {
                     if(scene.errorXOptions[i]) error2d.draw(i);
                     if(scene.errorYOptions[i]) error2d.draw(i + count);
                 }
-                if(scatter2d && scene.markerOptions[i]) {
+                if(scatter2d && scene.markerOptions[i] && !scene.hidden[i]) {
                     if(unselectBatch[i].length) {
                         var arg = Lib.repeat([], scene.count);
                         arg[i] = unselectBatch[i];
@@ -104,6 +109,15 @@ module.exports = function sceneUpdate(gd, subplot) {
             }
 
             scene.dirty = false;
+        };
+
+        // Hide or show the markers of traces by scene index, then draw again.
+        // A restyle of `visible` does a calc and an upload. setHidden does not.
+        scene.setHidden = (map) => {
+            for(const index in map) scene.hidden[index] = !!map[index];
+            clearGlCanvases(gd);
+            // A require at the top makes a cycle, because plot_api/subroutines loads the trace modules.
+            require('../../plot_api/subroutines').redrawReglTraces(gd);
         };
 
         // remove scene resources
@@ -132,6 +146,8 @@ module.exports = function sceneUpdate(gd, subplot) {
 
             scene.selectBatch = null;
             scene.unselectBatch = null;
+            scene.hidden = null;
+            scene.visibleCount = null;
 
             // we can't just delete _scene, because `destroy` is called in the
             // middle of supplyDefaults, before relinkPrivateKeys which will put it back.
