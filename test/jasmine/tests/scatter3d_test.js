@@ -291,6 +291,40 @@ describe('Test scatter3d interactions:', function() {
         .then(done, done.fail);
     });
 
+    it('@gl should allocate glyph outline vertices only when marker.line.width is above 0', function(done) {
+        var obj;
+        var fillCount;
+
+        Plotly.newPlot(gd, [{
+            type: 'scatter3d',
+            mode: 'markers',
+            x: [1, 2, 3],
+            y: [2, 3, 1],
+            z: [3, 1, 2],
+            marker: {symbol: 'square', size: 10}
+        }])
+        .then(function() {
+            obj = gd._fullLayout.scene._scene.glplot.objects[0];
+
+            fillCount = obj.vertexCount;
+
+            expect(fillCount).toBeGreaterThan(0, '# of fill vertices');
+            expect(obj.lineVertexCount).toBe(0, '# of outline vertices, no outline');
+
+            return Plotly.restyle(gd, 'marker.line.width', 2);
+        })
+        .then(function() {
+            expect(obj.vertexCount).toBe(fillCount, '# of fill vertices');
+            expect(obj.lineVertexCount).toBeGreaterThan(0, '# of outline vertices, with outline');
+
+            return Plotly.restyle(gd, 'marker.line.width', 0);
+        })
+        .then(function() {
+            expect(obj.lineVertexCount).toBe(0, '# of outline vertices, outline removed');
+        })
+        .then(done, done.fail);
+    });
+
     it('@gl should only accept texts for textposition otherwise textposition is set to middle center before passing to webgl', function(done) {
         Plotly.newPlot(gd, [{
             type: 'scatter3d',
