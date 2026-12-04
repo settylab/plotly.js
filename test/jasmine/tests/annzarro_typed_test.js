@@ -265,6 +265,34 @@ describe('scattergl typed positions', function() {
     });
 });
 
+describe('regl-scatter2d positions as regl buffers (splom)', function() {
+    var gd;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    it('still draws a splom, whose positions are {x, y} with a regl buffer, offset and count', function(done) {
+        Plotly.newPlot(gd, [{
+            type: 'splom',
+            dimensions: [{values: Array.from(f32(300, 31))}, {values: Array.from(f32(300, 32))}, {values: Array.from(f32(300, 33))}],
+            marker: {color: 'rgb(255, 0, 0)', size: 6}
+        }], {width: 400, height: 400})
+        .then(function() {
+            var canvas = gd.querySelector('.gl-canvas-context');
+            var gl = canvas.getContext('webgl');
+            var px = new Uint8Array(canvas.width * canvas.height * 4);
+            gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            var red = 0;
+            for(var i = 0; i < px.length; i += 4) if(px[i] > 200 && px[i + 1] < 60 && px[i + 3] > 200) red++;
+            expect(red).toBeGreaterThan(1000);
+        })
+        .then(done, done.fail);
+    });
+});
+
 describe('scatter3d flat typed positions', function() {
     var gd;
 
