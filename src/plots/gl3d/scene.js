@@ -293,7 +293,19 @@ proto.initializeGLPlot = function() {
         scene.render();
     };
 
+    scene.glplot.onoitstatus = function(status) {
+        var gd = scene.graphDiv;
+        if(gd && gd.emit) gd.emit('plotly_oitstatus', Lib.extendFlat({scene: scene.id}, status));
+    };
+    scene.oitMode = scene.fullSceneLayout.oit;
+    scene.glplot.setOIT(scene.oitMode);
+
     return true;
+};
+
+// order independent transparency status: {mode, tier, reason, format, mrt, nodes, passes, ...}
+proto.getOITStatus = function() {
+    return this.glplot && this.glplot.getOITStatus ? this.glplot.getOITStatus() : null;
 };
 
 proto.render = function() {
@@ -582,6 +594,12 @@ proto.plot = function(sceneData, fullLayout, layout) {
 
     // Update scene background
     scene.glplot.setClearColor(str2RGBAarray(fullSceneLayout.bgcolor));
+
+    // Update order independent transparency mode
+    if(scene.oitMode !== fullSceneLayout.oit) {
+        scene.oitMode = fullSceneLayout.oit;
+        scene.glplot.setOIT(scene.oitMode);
+    }
 
     // Update axes functions BEFORE updating traces
     scene.setConvert(axis);
