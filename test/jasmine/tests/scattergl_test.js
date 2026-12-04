@@ -567,8 +567,10 @@ describe('end-to-end scattergl tests', function() {
                 [1, 0, 0, 1]
             ]);
 
-            expect(opts.positions)
-                .toBeCloseToArray([1, 1, 2, 2, 3, 1]);
+            // calc passes Float32Array x and y of a markers-only trace without a copy
+            expect(opts.positions.x).toBe(gd._fullData[0].x);
+            expect(opts.positions.y).toBe(gd._fullData[0].y);
+            expect(opts.positions.count).toBe(3);
         })
         .then(done, done.fail);
     });
@@ -973,4 +975,327 @@ describe('Test texttemplate for scattergl', function() {
     }, '@gl', [
         ['%{x} is %{y}', ['*0* is $1000.00 !', '*1* is $1200.00 !']]
     ]);
+});
+
+function f32(n, seed) {
+    let a = new Float32Array(n);
+    let s = seed;
+    for (let i = 0; i < n; i++) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        a[i] = s / 4294967296;
+    }
+    return a;
+}
+
+describe('scattergl Float32Array positions', () => {
+    let gd;
+
+    beforeEach(() => { gd = createGraphDiv(); });
+    afterEach(() => {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function trace(x, y, extra) {
+        let t = {type: 'scattergl', mode: 'markers', x: x, y: y};
+        for (let k in extra) t[k] = extra[k];
+        return t;
+    }
+    function stash(i) { return gd.calcdata[i][0].t; }
+    function groups() { return gd._fullLayout._plots.xy._scene.scatter2d.groups; }
+
+    function options(i) { return gd._fullLayout._plots.xy._scene.markerOptions[i]; }
+    // Record the byte length of each Float32Array that goes to the GPU
+    function countUploads() {
+        let uploads = [];
+        ['bufferData', 'bufferSubData'].forEach((name) => {
+            let orig = WebGLRenderingContext.prototype[name];
+            spyOn(WebGLRenderingContext.prototype, name).and.callFake(function () {
+                let d = arguments[name === 'bufferData' ? 1 : 2];
+                if (d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
+                return orig.apply(this, arguments);
+            });
+        });
+        return uploads;
+    }
+    function pixels() {
+        let canvas = gd.querySelector('.gl-canvas-context');
+        let gl = canvas.getContext('webgl');
+        let px = new Uint8Array(canvas.width * canvas.height * 4);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
+    }
+
+    it('@gl gives Float32 x and y of a markers-only trace to regl-scatter2d as they are: no calc positions, lazy ids', (done) => {
+        let x = f32(1000, 1);
+        let y = f32(1000, 2);
+        Plotly.newPlot(gd, [trace(x, y)])
+        .then(() => {
+            let t = stash(0);
+            expect(t.positions).toBeUndefined();
+            expect(options(0).positions.x).toBe(x);
+            expect(options(0).positions.y).toBe(y);
+            expect(options(0).positions.count).toBe(1000);
+            expect(t.ids instanceof Uint32Array).toBe(true);
+            expect(t.ids[999]).toBe(999);
+            // The group reads x and y from GPU segments
+            expect(groups()[0].xy.x).toBe(x);
+            expect(groups()[0].xAttr.stride).toBe(4);
+            expect(groups()[0].count).toBe(1000);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl keeps plain positions for plain arrays, lines, and log axes', (done) => {
+        let x = f32(100, 3);
+        let y = f32(100, 4);
+        Plotly.newPlot(gd, [
+            trace(Array.from(x), Array.from(y)),
+            trace(x, y, {mode: 'lines+markers'}),
+            trace(x, y, {xaxis: 'x2'})
+        ], {xaxis2: {type: 'log', overlaying: 'x'}})
+        .then(() => {
+            expect(Array.isArray(stash(0).positions)).toBe(true);
+            expect(Array.isArray(stash(1).positions)).toBe(true);
+            expect(Array.isArray(stash(2).positions)).toBe(true);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl uploads chunks of one buffer once per axis, and nothing on a reorder, a restyle or new views of the same data', (done) => {
+        let X = f32(1500, 5);
+        let Y = f32(1500, 6);
+        function chunks() {
+            return [0, 500, 1000].map((a) => { return trace(X.subarray(a, a + 500), Y.subarray(a, a + 500)); });
+        }
+        let uploads = countUploads();
+        Plotly.newPlot(gd, chunks())
+        .then(() => {
+            // 1,500 points of 4 bytes, for x and for y
+            expect(uploads).toEqual([6000, 6000]);
+            uploads.length = 0;
+            return Plotly.moveTraces(gd, [0], [2]);
+        })
+        .then(() => {
+            return Plotly.restyle(gd, {'marker.color': 'red'}, [1]);
+        })
+        .then(() => {
+            return Plotly.restyle(gd, {visible: 'legendonly'}, [0]);
+        })
+        .then(() => {
+            return Plotly.restyle(gd, {visible: true}, [0]);
+        })
+        .then(() => {
+            // New views of the same bytes are the same data
+            return Plotly.react(gd, chunks(), gd.layout);
+        })
+        .then(() => {
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(() => {
+            expect(uploads).toEqual([]);
+            // New data uploads only its own bytes
+            return Plotly.restyle(gd, {x: [f32(500, 9)]}, [1]);
+        })
+        .then(() => {
+            expect(uploads).toEqual([2000]);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl a new datarevision uploads the same arrays again', (done) => {
+        let x = f32(100, 10);
+        let y = f32(100, 11);
+        let uploads = countUploads();
+        Plotly.newPlot(gd, [trace(x, y)], {datarevision: 1})
+        .then(() => {
+            uploads.length = 0;
+            x[0] = 0.5;
+            // Without a new datarevision, the same bytes are the same data
+            return Plotly.react(gd, [trace(x.subarray(0), y)], {datarevision: 1});
+        })
+        .then(() => {
+            expect(uploads).toEqual([]);
+            return Plotly.react(gd, [trace(x, y)], {datarevision: 2});
+        })
+        .then(() => {
+            expect(uploads).toEqual([400, 400]);
+            expect(groups()[0].xy.rev).toBe(2);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl draws a trace across segments in pieces with the same pixels, selection included', (done) => {
+        let createScatter = require('regl-scatter2d');
+        let segment = createScatter.xySegment;
+        let x = f32(3000, 12);
+        let y = f32(3000, 13);
+        let sel = [];
+        for (let i = 0; i < 3000; i += 7) sel.push(i);
+        let layout = {width: 400, height: 300, xaxis: {range: [0, 1]}, yaxis: {range: [0, 1]}};
+        let whole, wholeSel;
+        Plotly.newPlot(gd, [trace(x, y)], layout)
+        .then(() => {
+            expect(groups()[0].pieces).toBe(null);
+            whole = pixels();
+            return Plotly.restyle(gd, {selectedpoints: [sel]});
+        })
+        .then(() => {
+            wholeSel = pixels();
+            Plotly.purge(gd);
+            // A segment holds 1,024 points
+            createScatter.xySegment = 4096;
+            return Plotly.newPlot(gd, [trace(x, y)], layout);
+        })
+        .then(() => {
+            expect(groups()[0].pieces.length).toBe(3);
+            expect(pixels()).toEqual(whole);
+            return Plotly.restyle(gd, {selectedpoints: [sel]});
+        })
+        .then(() => {
+            expect(pixels()).toEqual(wholeSel);
+        })
+        .then(() => { createScatter.xySegment = segment; }, (e) => { createScatter.xySegment = segment; throw e; })
+        .then(done, done.fail);
+    });
+
+    it('@gl autoranges as plain arrays do, and scans an array for its extremes once', (done) => {
+        let x = f32(2000, 14);
+        let y = f32(2000, 15);
+        x[3] = NaN;
+        let range;
+        Plotly.newPlot(gd, [trace(Array.from(x), Array.from(y))])
+        .then(() => {
+            range = [gd._fullLayout.xaxis.range.slice(), gd._fullLayout.yaxis.range.slice()];
+            return Plotly.react(gd, [trace(x, y)]);
+        })
+        .then(() => {
+            expect([gd._fullLayout.xaxis.range, gd._fullLayout.yaxis.range]).toEqual(range);
+            // A new datarevision makes calc read the changed value
+            x[0] = 5;
+            return Plotly.restyle(gd, {'marker.color': 'red'});
+        })
+        .then(() => {
+            expect(gd._fullLayout.xaxis.range).toEqual(range[0]);
+            return Plotly.react(gd, [trace(x, y)], {datarevision: 1});
+        })
+        .then(() => {
+            expect(gd._fullLayout.xaxis.range[1]).toBeGreaterThan(5);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl keeps the fract32 half for doubles a float32 cannot hold', (done) => {
+        Plotly.newPlot(gd, [trace([1000.0000001, 1000.0000002], [1, 2])])
+        .then(() => {
+            expect(groups()[0].fractZero).toBe(false);
+            return Plotly.restyle(gd, {x: [[1, 2]]});
+        })
+        .then(() => {
+            expect(groups()[0].fractZero).toBe(true);
+        })
+        .then(done, done.fail);
+    });
+});
+
+describe('regl-scatter2d positions as regl buffers (splom)', () => {
+    let gd;
+
+    beforeEach(() => { gd = createGraphDiv(); });
+    afterEach(() => {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    it('@gl still draws a splom, whose positions are {x, y} with a regl buffer, offset and count', (done) => {
+        Plotly.newPlot(gd, [{
+            type: 'splom',
+            dimensions: [{values: Array.from(f32(300, 31))}, {values: Array.from(f32(300, 32))}, {values: Array.from(f32(300, 33))}],
+            marker: {color: 'rgb(255, 0, 0)', size: 6}
+        }], {width: 400, height: 400})
+        .then(() => {
+            let canvas = gd.querySelector('.gl-canvas-context');
+            let gl = canvas.getContext('webgl');
+            let px = new Uint8Array(canvas.width * canvas.height * 4);
+            gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            let red = 0;
+            for (let i = 0; i < px.length; i += 4) if (px[i] > 200 && px[i + 1] < 60 && px[i + 3] > 200) red++;
+            expect(red).toBeGreaterThan(1000);
+        })
+        .then(done, done.fail);
+    });
+});
+
+describe('regl-scatter2d {x, y} positions', () => {
+    let createScatter = require('regl-scatter2d');
+    let gd, regl, sc, uploads, segment;
+
+    beforeEach((done) => {
+        gd = createGraphDiv();
+        segment = createScatter.xySegment;
+        uploads = [];
+        Plotly.newPlot(gd, [{type: 'scattergl', mode: 'markers', x: [0, 1], y: [0, 1]}]).then(() => {
+            regl = gd._fullLayout._glcanvas.data()[0].regl;
+            sc = createScatter(regl);
+            ['bufferData', 'bufferSubData'].forEach((name) => {
+                let orig = WebGLRenderingContext.prototype[name];
+                spyOn(WebGLRenderingContext.prototype, name).and.callFake(function () {
+                    let d = arguments[name === 'bufferData' ? 1 : 2];
+                    if (d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
+                    return orig.apply(this, arguments);
+                });
+            });
+        }).then(done, done.fail);
+    });
+    afterEach(() => {
+        createScatter.xySegment = segment;
+        sc.destroy();
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function opts(x, y, a, b, rev) {
+        return {positions: {x: x.subarray(a, b), y: y.subarray(a, b), count: b - a, rev: rev}, size: 5, color: 'red'};
+    }
+    function sum() { return uploads.reduce((a, b) => { return a + b; }, 0); }
+
+    it('@gl uploads the views of one buffer once per axis, and the same bytes never again', () => {
+        let X = f32(1500, 21);
+        let Y = f32(1500, 22);
+        sc.update([opts(X, Y, 0, 500), opts(X, Y, 500, 1000)]);
+        expect(uploads).toEqual([4000, 4000]);
+
+        // New views of the same bytes, then the two groups in the other order
+        uploads = [];
+        sc.update([opts(X, Y, 0, 500), opts(X, Y, 500, 1000)]);
+        sc.update([opts(X, Y, 500, 1000), opts(X, Y, 0, 500)]);
+        sc.update([{color: 'blue'}, {size: 3}]);
+        expect(uploads).toEqual([]);
+
+        // A view of new bytes uploads the segment again
+        sc.update([opts(X, Y, 500, 1000), opts(X, Y, 1000, 1500)]);
+        expect(uploads).toEqual([6000, 6000]);
+
+        // A new revision uploads the same arrays
+        uploads = [];
+        sc.update([opts(X, Y, 500, 1000, 2), opts(X, Y, 1000, 1500, 2)]);
+        expect(sum()).toBe(8000);
+    });
+
+    it('@gl uploads by segment, never more than the segment size at once', () => {
+        createScatter.xySegment = 1024;
+        let X = f32(1000, 23);
+        let Y = f32(1000, 24);
+        sc.update([opts(X, Y, 0, 1000)]);
+        // Each axis holds 4,000 bytes in segments of 1,024
+        expect(uploads.length).toBe(8);
+        expect(Math.max.apply(null, uploads)).toBe(1024);
+        expect(sum()).toBe(8000);
+
+        // A view inside the uploaded bytes uploads nothing, and the unused segments go away
+        uploads = [];
+        sc.update([opts(X, Y, 100, 300)]);
+        sc.update([opts(X, Y, 0, 1000)]);
+        expect(sum()).toBe(2 * (1024 + 928));
+    });
 });
