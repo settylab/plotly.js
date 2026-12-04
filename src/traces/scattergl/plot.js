@@ -319,6 +319,11 @@ var exports = module.exports = function plot(gd, subplot, cdata) {
     if(isSelectMode) {
         // create scatter instance by cloning scatter2d
         if(!scene.select2d) {
+            // The focus layer shows the selected points and gets its WebGL context here
+            if (!prepareRegl(gd, ['ANGLE_instanced_arrays', 'OES_element_index_uint'], reglPrecompiled, true)) {
+                scene.init();
+                return;
+            }
             scene.select2d = createScatter(fullLayout._glcanvas.data()[1].regl);
         }
 
