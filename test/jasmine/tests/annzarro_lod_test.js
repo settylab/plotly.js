@@ -518,6 +518,27 @@ describe('scattergl layout.lod', function() {
         .then(done, done.fail);
     });
 
+    it('ignores the late context loss of a released canvas, and settles the new plot', function(done) {
+        var old;
+        plot(data(), layout(LOD))
+        .then(function() {
+            old = gd.querySelector('.gl-canvas-context');
+            Plotly.purge(gd);
+            return plot(data(), layout(LOD));
+        })
+        .then(function() {
+            expect(gd.querySelector('.gl-canvas-context')).not.toBe(old);
+            expect(scene().lod.state).toBe('preview');
+            // the browser reports the loss of the old context a task later, through Plotly's listener on that canvas
+            old.dispatchEvent(new Event('webglcontextlost'));
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['full:settle']);
+        })
+        .then(done, done.fail);
+    });
+
     // the full picture in parts
     var PARTS = {minpoints: 1000, budget: 500, maxstride: 64, settle: 40, slice: 400};
     function glOf() { return gd._fullLayout._glcanvas.data()[0].regl._gl; }
@@ -678,7 +699,11 @@ describe('scattergl layout.lod', function() {
         .then(function() {
             expect(timer.begun).toBe(2);
             expect(canvas().style.visibility).toBe('hidden');
+            // the loss of a canvas that is not this plot's (a released one) changes nothing
+            gd.emit('plotly_webglcontextlost', {event: {target: document.createElement('canvas')}, layer: 'contextLayer'});
             gd.emit('plotly_webglcontextlost', {});
+            expect(canvas().style.visibility).toBe('hidden');
+            gd.emit('plotly_webglcontextlost', {event: {target: canvas()}, layer: 'contextLayer'});
             expect(canvas().style.visibility).toBe('');
             timer.available = true;
             return wait(100);

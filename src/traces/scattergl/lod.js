@@ -268,8 +268,16 @@ module.exports = function attachLod(gd, subplot, scene) {
         })();
     }
 
-    function contextLost() {
-        cancel();
+    // only a loss of a canvas of this plot: the browser reports the loss of a released canvas a task
+    // later, on the same graph div, when a new plot may already be in it
+    function contextLost(d) {
+        var target = d && d.event && d.event.target;
+        var own = false;
+        var glcanvas = gd._fullLayout && gd._fullLayout._glcanvas;
+        if(target && glcanvas) {
+            glcanvas.each(function() { if(this === target) own = true; });
+        }
+        if(own) cancel();
     }
     if(gd.on) gd.on('plotly_webglcontextlost', contextLost);
 
