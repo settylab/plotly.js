@@ -99,6 +99,8 @@ proto.prepareOptions = function() {
         axes: scene.axesOptions,
         spikes: scene.spikeOptions,
         pickRadius: 10,
+        // AnnZarro: a static scene is never queried, so it draws no pick pass ahead of a query
+        pickIdleDelay: scene.staticMode ? 0 : 120,
         snapToData: true,
         autoScale: true,
         autoBounds: false,
@@ -468,13 +470,16 @@ proto.render = function() {
             pointData.bbox = bbox[0];
         }
 
+        // AnnZarro: hovermode false emits no hover events (upstream emitted
+        // them and only left the label out)
+        var hoverOn = !!scene.fullSceneLayout.hovermode;
         if(selection.distance < 5 && (selection.buttons || tabletmode)) {
             gd.emit('plotly_click', eventData);
-        } else {
+        } else if(hoverOn) {
             gd.emit('plotly_hover', eventData);
         }
 
-        this.oldEventData = eventData;
+        this.oldEventData = hoverOn ? eventData : undefined;
     } else {
         Fx.loneUnhover(svgContainer);
         if(this.oldEventData) gd.emit('plotly_unhover', this.oldEventData);
@@ -506,8 +511,76 @@ proto.recoverContext = function() {
 
 var axisProperties = [ 'xaxis', 'yaxis', 'zaxis' ];
 
+// AnnZarro: typed x, y and z of a scatter3d trace on linear axes are read
+// once, all three per point. The scan also notes whether every point is
+// finite, so that scatter3d's conversion and gl-scatter3d need no scan of
+// their own, and it is kept while the same data comes again (the same range
+// of the same buffers and the same layout.datarevision).
+function typedTraceBounds(scene, trace, bounds) {
+    var L = scene.fullSceneLayout;
+    var x = trace.x;
+    var y = trace.y;
+    var z = trace.z;
+    if(trace.type !== 'scatter3d') return false;
+    if(!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return false;
+    if(L.xaxis.type !== 'linear' || L.yaxis.type !== 'linear' || L.zaxis.type !== 'linear') return false;
+    var n = x.length;
+    if((trace._xlength || n) !== n || (trace._ylength || n) !== n || (trace._zlength || n) !== n ||
+        y.length !== n || z.length !== n) return false;
+
+    var rev = scene.fullLayout.datarevision;
+    var b = scene._typedBounds && scene._typedBounds[trace.uid];
+    if(!(b && b.n === n && b.rev === rev && sameRange(b.x, x) && sameRange(b.y, y) && sameRange(b.z, z))) {
+        var x0 = Infinity;
+        var x1 = -Infinity;
+        var y0 = Infinity;
+        var y1 = -Infinity;
+        var z0 = Infinity;
+        var z1 = -Infinity;
+        var bad = 0;
+        for(var i = 0; i < n; i++) {
+            var u = x[i];
+            var v = y[i];
+            var w = z[i];
+            if(u - u === 0) {
+                if(u < x0) x0 = u;
+                if(u > x1) x1 = u;
+            } else bad = 1;
+            if(v - v === 0) {
+                if(v < y0) y0 = v;
+                if(v > y1) y1 = v;
+            } else bad = 1;
+            if(w - w === 0) {
+                if(w < z0) z0 = w;
+                if(w > z1) z1 = w;
+            } else bad = 1;
+        }
+        b = {x: rangeOf(x), y: rangeOf(y), z: rangeOf(z), n: n, rev: rev,
+            lo: [x0, y0, z0], hi: [x1, y1, z1], finite: !bad};
+    }
+    if(scene._typedBoundsNext) scene._typedBoundsNext[trace.uid] = b;
+
+    for(var d = 0; d < 3; d++) {
+        if(b.lo[d] < bounds[0][d]) bounds[0][d] = b.lo[d];
+        if(b.hi[d] > bounds[1][d]) bounds[1][d] = b.hi[d];
+    }
+    // with every point finite, the bounds per axis are the bounds of the points
+    trace._typedBounds = b.finite ? {x: x, y: y, z: z, lo: b.lo, hi: b.hi} : null;
+    return true;
+}
+
+function rangeOf(a) {
+    return {buffer: a.buffer, offset: a.byteOffset, length: a.length};
+}
+
+function sameRange(r, a) {
+    return r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
+}
+
 function computeTraceBounds(scene, trace, bounds) {
     var fullSceneLayout = scene.fullSceneLayout;
+
+    if(typedTraceBounds(scene, trace, bounds)) return;
 
     for(var d = 0; d < 3; d++) {
         var axisName = axisProperties[d];
@@ -629,12 +702,19 @@ proto.plot = function(sceneData, fullLayout, layout) {
         [-Infinity, -Infinity, -Infinity]
     ];
 
+    // the scans of typed traces that are plotted again (see typedTraceBounds)
+    scene._typedBoundsNext = {};
+    // AnnZarro: with datascale 'all', traces hidden in the legend keep the
+    // scale (and so the positions of the other traces) as it is
+    var legendOnly = fullSceneLayout.datascale === 'all';
     for(i = 0; i < sceneData.length; ++i) {
         data = sceneData[i];
-        if(data.visible !== true || data._length === 0) continue;
+        if((data.visible !== true && !(legendOnly && data.visible === 'legendonly')) || data._length === 0) continue;
 
         computeTraceBounds(this, data, dataBounds);
     }
+    scene._typedBounds = scene._typedBoundsNext;
+    scene._typedBoundsNext = null;
     computeAnnotationBounds(this, dataBounds);
 
     var dataScale = [1, 1, 1];
@@ -1087,6 +1167,10 @@ proto.updateFx = function(dragmode, hovermode) {
 
     // to put dragmode and hovermode on the same grounds from relayout
     scene.fullSceneLayout.hovermode = hovermode;
+
+    // AnnZarro: without hover the scene is picked only when the button goes
+    // down (for plotly_click): pointer moves cost nothing
+    if(scene.glplot) scene.glplot.pickOnPress = !hovermode;
 };
 
 function flipPixels(pixels, w, h) {

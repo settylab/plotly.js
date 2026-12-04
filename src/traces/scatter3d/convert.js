@@ -199,24 +199,47 @@ function formatParam(paramIn, len, calculate, dflt, extraFn) {
 // AnnZarro: the positions of a markers-only trace whose x, y and z are typed
 // arrays on linear axes, as one Float32Array (scaled like the per-point path:
 // the same float32 values), or null for any other trace
-function flatPositions(data, sceneLayout, scaleFactor, x, y, z, len) {
-    if(!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return null;
+function flatEligible(data, sceneLayout, x, y, z, len) {
+    if(!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return false;
     if(sceneLayout.xaxis.type !== 'linear' || sceneLayout.yaxis.type !== 'linear' ||
-        sceneLayout.zaxis.type !== 'linear') return null;
-    if(data.mode !== 'markers') return null;
-    if(data.surfaceaxis !== undefined && data.surfaceaxis >= 0) return null;
+        sceneLayout.zaxis.type !== 'linear') return false;
+    if(data.mode !== 'markers') return false;
+    if(data.surfaceaxis !== undefined && data.surfaceaxis >= 0) return false;
     var e = ['error_x', 'error_y', 'error_z'];
-    for(var k = 0; k < 3; k++) if(data[e[k]] && data[e[k]].visible) return null;
+    for(var k = 0; k < 3; k++) if(data[e[k]] && data[e[k]].visible) return false;
     if(data.projection) {
         var p = data.projection;
-        if((p.x && p.x.show) || (p.y && p.y.show) || (p.z && p.z.show)) return null;
+        if((p.x && p.x.show) || (p.y && p.y.show) || (p.z && p.z.show)) return false;
     }
-    if(y.length < len || z.length < len) return null;
+    if(y.length < len || z.length < len) return false;
+    return true;
+}
+
+function flatPositions(data, sceneLayout, scaleFactor, x, y, z, len) {
+    if(!flatEligible(data, sceneLayout, x, y, z, len)) return null;
 
     var sx = scaleFactor[0];
     var sy = scaleFactor[1];
     var sz = scaleFactor[2];
     var out = new Float32Array(3 * len);
+    // AnnZarro: the scene's bounds scan has read these arrays (every point
+    // finite). Its bounds times the scale are the bounds below, the same
+    // doubles: the scale is positive, so the smallest product is the product
+    // of the smallest value. Only fill.
+    var tb = data._typedBounds;
+    if(tb && tb.x === x && tb.y === y && tb.z === z && x.length === len && sx > 0 && sy > 0 && sz > 0) {
+        for(var q = 0, o = 0; q < len; q++, o += 3) {
+            out[o] = x[q] * sx;
+            out[o + 1] = y[q] * sy;
+            out[o + 2] = z[q] * sz;
+        }
+        out.bounds = [
+            [tb.lo[0] * sx, tb.lo[1] * sy, tb.lo[2] * sz],
+            [tb.hi[0] * sx, tb.hi[1] * sy, tb.hi[2] * sz]
+        ];
+        out.finite = true;
+        return out;
+    }
     // the bounds of the finite points, from the same doubles as the per-point path
     var lo = [Infinity, Infinity, Infinity];
     var hi = [-Infinity, -Infinity, -Infinity];
@@ -240,7 +263,31 @@ function flatPositions(data, sceneLayout, scaleFactor, x, y, z, len) {
     return out;
 }
 
-function convertPlotlyOptions(scene, data) {
+// AnnZarro: what says that x, y and z hold the same data as at the last
+// update: the same range of the same buffers (a new view object of the same
+// range is the same data) and the same layout.datarevision
+function rangeOf(a) {
+    return {buffer: a.buffer, offset: a.byteOffset, length: a.length};
+}
+
+function sameRange(r, a) {
+    return r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
+}
+
+// AnnZarro: a trace is never picked with hoverinfo 'skip', and when it has
+// more points than a pick id can tell apart: gl3d writes the point index into
+// 24 bits of the pick buffer, so the ids of a longer trace would name other
+// points. Such a trace is drawn but cannot be hovered or clicked, and says so.
+function neverPicked(data, len) {
+    if(data.hoverinfo === 'skip') return true;
+    if(len <= createLineWithMarkers.maxPickPoints) return false;
+    Lib.warn('scatter3d trace ' + data.index + ' has ' + len + ' points; more than ' +
+        createLineWithMarkers.maxPickPoints + ' cannot be told apart by hover or click, so it gets neither. ' +
+        'Split the trace, or set hoverinfo to *skip*.');
+    return true;
+}
+
+function convertPlotlyOptions(scene, data, self, sendPositions) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
     var scaleFactor = scene.dataScale;
@@ -263,8 +310,28 @@ function convertPlotlyOptions(scene, data) {
     // AnnZarro: typed x, y and z of a markers-only trace on linear axes give
     // one flat Float32Array of positions (x, y, z per point), not one small
     // array per point; the disc path uploads it as is
-    var flat = flatPositions(data, sceneLayout, scaleFactor, x, y, z, len);
-    if(flat) {
+    //
+    // The positions of the last update are kept when the same data comes
+    // again with the same scale: gl-scatter3d then keeps its position and id
+    // buffers (`positionsKept`) and takes only the new colour, size and
+    // opacity. It asks for the positions (`positionsMissing`) if it cannot.
+    var rev = scene.fullLayout.datarevision;
+    var skip = neverPicked(data, len);
+    var k = self && self._flatKey;
+    var kept = !sendPositions && !!k && k.n === len && k.rev === rev && k.skip === skip &&
+        k.s[0] === scaleFactor[0] && k.s[1] === scaleFactor[1] && k.s[2] === scaleFactor[2] &&
+        !!self.scatterPlot && !!self.scatterPlot.flatState &&
+        flatEligible(data, sceneLayout, x, y, z, len) &&
+        sameRange(k.x, x) && sameRange(k.y, y) && sameRange(k.z, z);
+    var flat = kept ? null : flatPositions(data, sceneLayout, scaleFactor, x, y, z, len);
+    if(self) {
+        self._flatKey = kept ? k : flat ? {x: rangeOf(x), y: rangeOf(y), z: rangeOf(z), n: len, rev: rev, skip: skip,
+            s: scaleFactor.slice()} : null;
+    }
+    if(kept) {
+        // the flat positions a pickable trace keeps for hover; none for a trace that is never picked
+        points = skip ? null : self.dataPoints;
+    } else if(flat) {
         points = flat;
     } else {
         // Convert points
@@ -279,7 +346,7 @@ function convertPlotlyOptions(scene, data) {
     }
 
     // convert text
-    if(flat && !Lib.isArrayOrTypedArray(data.text)) {
+    if((flat || kept) && !Lib.isArrayOrTypedArray(data.text)) {
         // AnnZarro: markers only, so one text for all points needs no array
         text = data.text;
     } else if(Array.isArray(data.text)) {
@@ -326,6 +393,8 @@ function convertPlotlyOptions(scene, data) {
     // Build object parameters
     params = {
         position: points,
+        positionsKept: kept,
+        skip: skip,
         mode: data.mode,
         text: text
     };
@@ -421,7 +490,7 @@ proto.update = function(data) {
     this.data = data;
 
     // Run data conversion
-    var options = convertPlotlyOptions(this.scene, data);
+    var options = convertPlotlyOptions(this.scene, data, this);
 
     if('mode' in options) {
         this.mode = options.mode;
@@ -436,7 +505,9 @@ proto.update = function(data) {
                  arrayToColor(options.lineColor);
 
     // Save data points (AnnZarro: not the flat positions of a trace that is never picked)
-    this.dataPoints = (Lib.isTypedArray(options.position) && data.hoverinfo === 'skip') ? [] : options.position;
+    if(!options.positionsKept) {
+        this.dataPoints = (Lib.isTypedArray(options.position) && options.skip) ? [] : options.position;
+    }
 
     lineOptions = {
         gl: this.scene.glplot.gl,
@@ -469,6 +540,7 @@ proto.update = function(data) {
     scatterOptions = {
         gl: this.scene.glplot.gl,
         position: options.position,
+        positionsKept: options.positionsKept,
         color: options.scatterColor,
         size: options.scatterSize,
         glyph: options.scatterMarker,
@@ -476,7 +548,7 @@ proto.update = function(data) {
         orthographic: true,
         markerRender: this.scene.fullSceneLayout.markerrender,
         // AnnZarro: a trace that is never picked (hoverinfo 'skip') needs no pick ids
-        pick: data.hoverinfo !== 'skip',
+        pick: !options.skip,
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
@@ -485,8 +557,17 @@ proto.update = function(data) {
     };
 
     if(this.mode.indexOf('markers') !== -1) {
-        if(this.scatterPlot) this.scatterPlot.update(scatterOptions);
-        else {
+        if(this.scatterPlot) {
+            this.scatterPlot.update(scatterOptions);
+            if(this.scatterPlot.positionsMissing) {
+                // gl-scatter3d could not keep its buffers (another marker path): convert the positions after all
+                options = convertPlotlyOptions(this.scene, data, this, true);
+                this.dataPoints = (Lib.isTypedArray(options.position) && options.skip) ? [] : options.position;
+                scatterOptions.position = options.position;
+                scatterOptions.positionsKept = false;
+                this.scatterPlot.update(scatterOptions);
+            }
+        } else {
             this.scatterPlot = createScatterPlot(scatterOptions);
             this.scatterPlot._trace = this;
             this.scatterPlot.highlightScale = 1;
@@ -607,5 +688,8 @@ function createLineWithMarkers(scene, data) {
     plot.update(data);
     return plot;
 }
+
+// the points one trace can have and still be picked (ids 0 to 2^24 - 2; the last id means none)
+createLineWithMarkers.maxPickPoints = 16777215;
 
 module.exports = createLineWithMarkers;

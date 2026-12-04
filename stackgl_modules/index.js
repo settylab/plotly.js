@@ -20980,6 +20980,16 @@ function createScene(options) {
     mouseListener: null,
     _stopped: false,
 
+    // AnnZarro: the pick pass. 'lazy': drawn when a pointer event queries it, or pickIdleDelay ms after the last
+    // frame that changed it (0: never ahead of the query). 'eager': drawn in every frame that changed it (upstream).
+    // While pickHold is set (a preview frame is on screen) no pass is drawn and nothing is queried.
+    pickMode:      options.pickMode || 'lazy',
+    pickIdleDelay: options.pickIdleDelay === undefined ? 120 : options.pickIdleDelay,
+    pickHold:      false,
+    // AnnZarro: query the pick buffers only when the main button goes down (hover is off): pointer moves draw nothing
+    pickOnPress:   false,
+    pickStats:     {draws: 0},
+
     getAspectratio: function() {
       return {
         x: this.aspect[0],
@@ -20989,10 +20999,13 @@ function createScene(options) {
     },
 
     setAspectratio: function(aspectratio) {
+      // AnnZarro: the pick buffers are out of date only if the ratio changed (plotly sets it at every plot call)
+      if(this.aspect[0] !== aspectratio.x || this.aspect[1] !== aspectratio.y || this.aspect[2] !== aspectratio.z) {
+        pickDirty = true
+      }
       this.aspect[0] = aspectratio.x
       this.aspect[1] = aspectratio.y
       this.aspect[2] = aspectratio.z
-      pickDirty = true
     },
 
     setBounds: function(axisIndex, range) {
@@ -21136,6 +21149,10 @@ function createScene(options) {
     }
 
     scene._stopped = true
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
 
     window.removeEventListener('resize', resizeListener)
     canvas.removeEventListener('webglcontextlost', checkContextLoss)
@@ -21202,7 +21219,12 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        for(var i=0; i<numPick; ++i) {
+        var pickNow = !scene.pickHold && (!scene.pickOnPress || ((buttons & 1) && !(scene._prevButtons & 1)))
+        if(pickNow && scene.pickMode === 'lazy') {
+          ensurePick()
+        }
+
+        for(var i=0; i<numPick && pickNow && !pickEmpty; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -21230,17 +21252,27 @@ function createScene(options) {
         }
       }
 
+      // AnnZarro: a hover that changes nothing in the picture needs no frame: the axis spikes are off and the
+      // hovered cloud is not drawn larger (highlightScale 1, as plotly sets it). The render callback alone
+      // then gives the hover label and events, as it does from the frame.
+      var e = spikes.enabled
+      var still = !e[0] && !e[1] && !e[2] && !!scene.onrender && pickFrameSeen &&
+                  (!prevObj || prevObj.highlightScale === 1) &&
+                  (!selection.object || selection.object.highlightScale === 1)
       if(prevObj && prevObj !== selection.object) {
         if(prevObj.highlight) {
           prevObj.highlight(null)
         }
-        dirty = true
+        dirty = dirty || !still
       }
       if(selection.object) {
         if(selection.object.highlight) {
           selection.object.highlight(selection.data)
         }
-        dirty = true
+        dirty = dirty || !still
+      }
+      if(still && !dirty && (prevObj || selection.object)) {
+        scene.onrender()
       }
 
       change = change || (selection.object !== prevObj)
@@ -21271,11 +21303,77 @@ function createScene(options) {
 
   canvas.addEventListener('webglcontextlost', checkContextLoss)
 
+  var pickTimer = null
+  var pickFrameSeen = false
+  var pickEmpty = false
+
+  // AnnZarro: true if some object that is drawn into a pick buffer can be picked
+  function anyPickable() {
+    for(var i=0; i<objects.length; ++i) {
+      if(pickBufferIds[i] >= 0 && objects[i].drawPick && !objects[i].noPick) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // AnnZarro: draw the pick buffers and read them back now, if they are out of date
+  function ensurePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!pickDirty || !pickFrameSeen || scene.pickHold || scene._stopped || scene.contextLost) {
+      return
+    }
+    pickDirty = false
+    renderPick()
+    // the pick pass draws at pixel ratio 1; objects read their own ratio when a query follows (mesh pick)
+    for(var i=0; i<objects.length; ++i) {
+      objects[i].pixelRatio = scene.pixelRatio
+    }
+    if(scene.contextLost || pickEmpty) {
+      return
+    }
+    for(var j=0; j<pickBuffers.length; ++j) {
+      pickBuffers[j].sync()
+    }
+  }
+  scene.ensurePick = ensurePick
+
+  // AnnZarro: the pick pass ahead of the first query, once the scene is at rest
+  function schedulePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!(scene.pickIdleDelay > 0) || scene.pickHold || scene.pickOnPress) {
+      return
+    }
+    pickTimer = setTimeout(function() {
+      pickTimer = null
+      if(scene._prevButtons) {
+        // nothing is queried while a button is held: look again later
+        schedulePick()
+      } else {
+        ensurePick()
+      }
+    }, scene.pickIdleDelay)
+  }
+
   //Render the scene for mouse picking
   function renderPick() {
     if(checkContextLoss()) {
       return
     }
+
+    // AnnZarro: nothing can be picked (every trace has hoverinfo 'skip'): no pass, and no query reads the buffers
+    pickEmpty = !anyPickable()
+    if(pickEmpty) {
+      return
+    }
+
+    scene.pickStats.draws++
 
     gl.colorMask(true, true, true, true)
     gl.depthMask(true)
@@ -21638,7 +21736,8 @@ function createScene(options) {
       obj.axes = scene.axes
 
       dirty = dirty || !!obj.dirty
-      pickDirty = pickDirty || !!obj.dirty
+      // AnnZarro: an update that changed nothing the pick pass reads (pickClean) leaves the pick buffers as they are
+      pickDirty = pickDirty || (!!obj.dirty && !obj.pickClean)
       var obb = obj.bounds
       if(obb) {
         var olo = obb[0]
@@ -21739,9 +21838,15 @@ function createScene(options) {
     }
 
     //If state changed, then redraw pick buffers
+    pickFrameSeen = true
     if(pickDirty) {
-      pickDirty = false
-      renderPick()
+      if(scene.pickMode === 'lazy') {
+        // AnnZarro: not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
+        schedulePick()
+      } else {
+        pickDirty = false
+        renderPick()
+      }
     }
 
     //Recalculate pixel data
@@ -21910,6 +22015,7 @@ function createScene(options) {
     dirty = false
     for(var i=0; i<numObjs; ++i) {
       objects[i].dirty = false
+      objects[i].pickClean = false
     }
   }
 
@@ -23108,14 +23214,14 @@ function discKind(glyphs, n) {
 proto._discBlocker = function(options) {
   var mode = this.markerRender
   if(mode !== 'disc' && mode !== 'auto') return 'markerRender is ' + mode
-  if(!options.position) return 'no positions'
+  if(!options.position && !options.positionsKept) return 'no positions'
   if(!this.useOrtho) return 'perspective sizing'
   for(var i = 0; i < 3; ++i) if(this.axesProject[i]) return 'axes projection'
   var angles = options.angle
   if(angles && (!isArrayOrTypedArray(angles) || angles.length)) return 'marker angle'
   var al = options.alignment
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
-  var kind = discKind(options.glyph, positionCount(options.position))
+  var kind = discKind(options.glyph, this._count(options))
   if(!kind) return 'symbol is not circle or circle-open'
   if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color, this.lineWidth > 0) &&
      !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
@@ -23251,10 +23357,25 @@ proto._updateDiscFlat = function(options, points, n, outline) {
   var size = sizes ? +sizes : 12
   var pick = options.pick !== false
 
+  // AnnZarro: the same positions as at the last update (positionsKept): the position and id buffers stay, and so does
+  // the pick buffer when the size is the same (the pick pass reads neither colour nor opacity)
+  if(options.positionsKept) {
+    var fs = this.flatState
+    if(fs.n !== n || fs.pick !== pick || outline || fs.outline) return false
+    this.pickClean = fs.size === size && fs.kind === this._kind
+    fs.size = size
+    fs.kind = this._kind
+    fs.kept++
+    this.discConst = {color: color, size: size, noPick: !pick}
+    return true
+  }
+
   var lowerBound = [ Infinity, Infinity, Infinity]
   var upperBound = [-Infinity,-Infinity,-Infinity]
   var finite = true
-  for(var i = 0; i < n; ++i) {
+  // AnnZarro: the caller has scanned the points (every point finite, bounds given)
+  var scanned = points.finite === true && !!points.bounds
+  for(var i = 0; i < n && !scanned; ++i) {
     var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
     if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) { finite = false; continue }   // NaN or infinite
     if(x0 < lowerBound[0]) lowerBound[0] = x0
@@ -23311,15 +23432,22 @@ proto._updateDiscFlat = function(options, points, n, outline) {
 
   if(positionArray) pool.free(positionArray)
   if(idArray) pool.free(idArray)
+  this.flatState = {n: n, pick: pick, outline: !!outline, size: size, kind: this._kind, kept: 0}
   return true
 }
 
 // Fill the disc buffers, 1 vertex per point. Returns false if the disc path cannot be used.
+// AnnZarro: the number of points of an update; with positionsKept, that of the buffers kept from the last one
+proto._count = function(options) {
+  return options.positionsKept ? this.flatState.n : positionCount(options.position)
+}
+
 proto._updateDisc = function(options) {
   var gl = this.gl
   var points = options.position
-  var n = positionCount(points)
+  var n = this._count(options)
   var kind = discKind(options.glyph, n)
+  this._kind = kind
   var outline = this.lineWidth > 0
   try {
     this._discSetup(kind, outline)
@@ -23328,7 +23456,7 @@ proto._updateDisc = function(options) {
     return false
   }
 
-  if(isFlatPositions(points)) {
+  if(isFlatPositions(points) || options.positionsKept) {
     var fc = options.color
     var flc = options.lineColor
     var perPoint = (isArrayOrTypedArray(fc) && isArrayOrTypedArray(fc[0])) || isArrayOrTypedArray(options.size) ||
@@ -23337,6 +23465,7 @@ proto._updateDisc = function(options) {
       if(!this._discSizeFits(options.size ? +options.size : 12)) return false
       return this._updateDiscFlat(options, points, n, outline)
     }
+    if(options.positionsKept) return false
     points = unflattenPositions(points)
   }
 
@@ -23652,6 +23781,11 @@ proto.pick = function(selected) {
   if(selected.id !== this.pickId) {
     return null
   }
+  // AnnZarro: the buffer holds 24 bits of the point index (the last value means none): the ids of a longer cloud
+  // would name other points, so it gives no hit
+  if(this.pointCount > 16777215) {
+    return null
+  }
   var x = selected.value[2] + (selected.value[1]<<8) + (selected.value[0]<<16)
   if(x >= this.pointCount || x < 0) {
     return null
@@ -23802,16 +23936,34 @@ proto.update = function(options) {
   //Set dirty flag
   this.dirty = true
 
+  // AnnZarro: a cloud that is never picked (hoverinfo 'skip'). The scene draws no pick pass when no object can be picked.
+  if('pick' in options) this.noPick = options.pick === false
+
   //Create new buffers
   var points = options.position
 
   //Circle markers as 1 vertex discs
   if('markerRender' in options) this.markerRender = options.markerRender
   if('discHardEdge' in options) this.discHardEdge = !!options.discHardEdge
+  // AnnZarro: with positionsKept the caller sends no positions; if the buffers of the last update cannot serve
+  // this one, positionsMissing asks for them
+  var kept = !!options.positionsKept
+  this.positionsMissing = false
+  this.pickClean = false
+  if(!kept) this.flatState = null
+  else if(!this.flatState) {
+    this.positionsMissing = true
+    return
+  }
   this.discBlocker = this._discBlocker(options)
   this.discActive = false
   if(!this.discBlocker && this._updateDisc(options)) {
     this.discActive = true
+    return
+  }
+  if(kept) {
+    this.flatState = null
+    this.positionsMissing = true
     return
   }
   if(this.sizeBuffer) this.sizeBuffer.update(1) // release the disc buffers while glyphs are in use
@@ -24529,6 +24681,18 @@ proto.query = function(x, y, radius) {
      c0,
      [c1, c2, c3],
      Math.sqrt(closest[2]))
+}
+
+// AnnZarro: read the buffer back now (a pick pass drawn on demand is queried at once)
+proto.sync = function() {
+  if(!this.gl) {
+    return
+  }
+  if(this._readTimeout) {
+    clearTimeout(this._readTimeout)
+  }
+  this._readCallback()
+  this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null)
 }
 
 proto.dispose = function() {
