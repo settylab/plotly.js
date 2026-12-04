@@ -9,6 +9,7 @@ var createGraphDiv = require('../assets/create_graph_div');
 var destroyGraphDiv = require('../assets/destroy_graph_div');
 
 var delay = require('../assets/delay');
+var mouseEvent = require('../assets/mouse_event');
 
 function countCanvases() {
     return d3SelectAll('canvas').size();
@@ -344,5 +345,174 @@ describe('Test scatter3d interactions:', function() {
             expect(gd._fullLayout.scene._scene.glplot.objects[0].opacity).toEqual(0);
         })
         .then(done, done.fail);
+    });
+    describe('circle markers as discs:', function() {
+        function point(marker, extra) {
+            return Lib.extendFlat({
+                type: 'scatter3d',
+                mode: 'markers',
+                x: [1, 2, 3],
+                y: [2, 3, 1],
+                z: [3, 1, 2],
+                marker: marker
+            }, extra || {});
+        }
+
+        function scatterPlot() {
+            return gd._fullLayout.scene._scene.traces[gd._fullData[0].uid].scatterPlot;
+        }
+
+        function plot(marker, markerrender, extra) {
+            return Plotly.newPlot(gd, [point(marker, extra)], {scene: {markerrender: markerrender}});
+        }
+
+        it('@gl should draw glyph meshes by default', function(done) {
+            Plotly.newPlot(gd, [point({size: 10})])
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(false);
+                expect(scatterPlot().vertexCount).toBeGreaterThan(3, '# of vertices');
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should draw one vertex per circle with markerrender auto and disc, and a glyph mesh with glyph', function(done) {
+            plot({size: 10}, 'auto')
+            .then(function() {
+                var o = scatterPlot();
+                expect(o.discActive).toBe(true, 'auto');
+                expect(o.vertexCount).toBe(3, 'auto, # of vertices');
+                expect(o.lineVertexCount).toBe(0, 'auto, # of outline vertices');
+                return plot({size: 10}, 'disc');
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true, 'disc');
+                expect(scatterPlot().vertexCount).toBe(3, 'disc, # of vertices');
+                return plot({size: 10}, 'glyph');
+            })
+            .then(function() {
+                var o = scatterPlot();
+                expect(o.discActive).toBe(false, 'glyph');
+                expect(o.vertexCount).toBeGreaterThan(3, 'glyph, # of vertices');
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should switch between disc and glyph on relayout', function(done) {
+            plot({size: 10}, 'disc')
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true);
+                return Plotly.relayout(gd, 'scene.markerrender', 'glyph');
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(false);
+                return Plotly.relayout(gd, 'scene.markerrender', 'auto');
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should fall back to glyphs, with a reason, where a disc cannot draw the marker', function(done) {
+            plot({size: 10, symbol: 'square'}, 'disc')
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(false, 'square');
+                expect(scatterPlot().discBlocker).toBe('symbol is not circle or circle-open', 'square');
+                return plot({size: 10}, 'disc', {projection: {z: {show: true}}});
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(false, 'projection');
+                expect(scatterPlot().discBlocker).toBe('axes projection', 'projection');
+                return plot({size: 5000}, 'disc');
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(false, 'oversize');
+                expect(scatterPlot().discBlocker).toMatch(/exceeds point size cap/, 'oversize');
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should draw circle-open and marker.line as discs', function(done) {
+            plot({size: 10, symbol: 'circle-open'}, 'disc')
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true, 'circle-open');
+                return plot({size: 10, line: {width: 2, color: 'black'}}, 'disc');
+            })
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true, 'marker.line');
+                expect(scatterPlot().vertexCount).toBe(3, 'marker.line, # of vertices');
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should draw marker.line.width as requested, not clamped to the GL line width range', function(done) {
+            plot({size: 40, color: 'red', line: {color: 'cyan', width: 6}}, 'disc')
+            .then(function() {
+                var o = scatterPlot();
+                expect(o.discActive).toBe(true);
+                expect(o._discLineHalf(2)).toBe(6);
+                expect(o._discLineHalf(1)).toBe(3);
+                return Plotly.restyle(gd, 'marker.line.width', 0);
+            })
+            .then(function() {
+                expect(scatterPlot()._discLineHalf(2)).toBe(0);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl should keep a transparent fill with an opaque outline in the opaque pass', function(done) {
+            plot({size: 40, color: 'rgba(0,0,0,0)', line: {color: 'cyan', width: 2}}, 'disc')
+            .then(function() {
+                expect(scatterPlot().discActive).toBe(true);
+                expect(scatterPlot().hasAlpha).toBe(false, 'ring');
+                return Plotly.restyle(gd, 'marker.line.width', 0);
+            })
+            .then(function() {
+                expect(scatterPlot().hasAlpha).toBe(true, 'no outline');
+                return Plotly.restyle(gd, {'marker.color': 'rgba(255,0,0,0.5)', 'marker.line.width': 2});
+            })
+            .then(function() {
+                expect(scatterPlot().hasAlpha).toBe(true, 'half transparent fill');
+            })
+            .then(done, done.fail);
+        });
+
+        ['disc', 'glyph'].forEach(function(markerrender) {
+            it('@gl should pick the original point number past a missing point with markerrender ' + markerrender, function(done) {
+                var hover;
+
+                Plotly.newPlot(gd, [{
+                    type: 'scatter3d',
+                    mode: 'markers',
+                    x: [null, 0],
+                    y: [0, 0],
+                    z: [0, 0],
+                    marker: {size: 20}
+                }], {
+                    width: 400,
+                    height: 400,
+                    margin: {l: 0, r: 0, t: 0, b: 0},
+                    scene: {
+                        markerrender: markerrender,
+                        xaxis: {range: [-1, 1]},
+                        yaxis: {range: [-1, 1]},
+                        zaxis: {range: [-1, 1]},
+                        camera: {projection: {type: 'orthographic'}}
+                    }
+                })
+                .then(delay(20))
+                .then(function() {
+                    gd.on('plotly_hover', function(eventData) { hover = eventData.points[0]; });
+                    mouseEvent('mouseover', 0, 0);
+                    mouseEvent('mouseover', 200, 200);
+                })
+                .then(delay(100))
+                .then(function() {
+                    expect(hover).toBeDefined('hover fired');
+                    expect(hover.pointNumber).toBe(1, 'point number');
+                })
+                .then(done, done.fail);
+            });
+        });
     });
 });
