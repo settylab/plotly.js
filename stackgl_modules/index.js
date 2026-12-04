@@ -22832,6 +22832,7 @@ function PointCloud(
   this.discHardEdge    = false
   this.discSet         = null
   this.discCur         = null
+  this.lodStride       = 0   // AnnZarro: > 1 draws every lodStride-th disc (a preview; never the pick pass)
   this.discOutline     = false
   this.lineColorBuffer = null
   this.sizeBuffer      = null
@@ -23255,7 +23256,9 @@ proto._discSetup = function(kind, outline) {
     this.discSet[key] = {
       shader: createDiscShader(gl, outline, false),
       pickShader: createDiscShader(gl, outline, true),
-      vao: createVAO(gl, attrs)
+      vao: createVAO(gl, attrs),
+      attrs: attrs,
+      lod: null
     }
   }
   this.discCur = this.discSet[key]
@@ -23289,6 +23292,36 @@ proto._discSetup = function(kind, outline) {
     }
     this.discUnit = {cx: 0, cy: 0, a: si / ni, b: so / no}
   }
+}
+
+// AnnZarro: the discs a preview can thin out (0 when the markers are not discs)
+proto.lodPoints = function() {
+  return this.discActive ? this.vertexCount : 0
+}
+
+// AnnZarro: a second vertex array of the same buffers with the element indices 0, k, 2k, ... for a preview of every
+// k-th disc; kept until k or the number of discs changes. Null when 32-bit element indices are missing.
+proto._discLod = function(set, k) {
+  var gl = this.gl
+  var count = Math.ceil(this.vertexCount / k)
+  var lod = set.lod
+  if(lod && lod.k === k && lod.count === count) return lod
+  if(this.lodIndex32 === undefined) {
+    this.lodIndex32 = !!((typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) ||
+                         gl.getExtension('OES_element_index_uint'))
+  }
+  if(!this.lodIndex32 || !count) return null
+  var index = new Uint32Array(count)
+  for(var i = 0; i < count; ++i) index[i] = i * k
+  if(lod) {
+    lod.elements.update(index)
+  } else {
+    lod = set.lod = {elements: createBuffer(gl, index, gl.ELEMENT_ARRAY_BUFFER)}
+    lod.vao = createVAO(gl, set.attrs, lod.elements, gl.UNSIGNED_INT)
+  }
+  lod.k = k
+  lod.count = count
+  return lod
 }
 
 // Whether a sprite of this marker size (device pixels, +2 for the antialiasing margin) fits the driver's point size cap
@@ -23637,19 +23670,27 @@ function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {
     gl.colorMask(true, true, true, false)
   }
 
-  set.vao.bind()
+  // AnnZarro: a preview draws every lodStride-th disc through an index buffer; the pick pass draws them all
+  var vao = set.vao
+  var count = points.vertexCount
+  var lod = !pick && points.lodStride > 1 ? points._discLod(set, points.lodStride) : null
+  if(lod) {
+    vao = lod.vao
+    count = lod.count
+  }
+  vao.bind()
   points._discConstAttrs(gl)
-  set.vao.draw(gl.POINTS, points.vertexCount)
+  vao.draw(gl.POINTS, count)
   if(rimPass) {
     uniforms.rim = 1
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
     gl.depthMask(false)
-    set.vao.draw(gl.POINTS, points.vertexCount)
+    vao.draw(gl.POINTS, count)
     gl.depthMask(true)
     gl.disable(gl.BLEND)
   }
-  set.vao.unbind()
+  vao.unbind()
   if(a2c) {
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
     gl.colorMask(true, true, true, true)
@@ -24298,6 +24339,10 @@ proto.dispose = function() {
       this.discSet[k].shader.dispose()
       this.discSet[k].pickShader.dispose()
       this.discSet[k].vao.dispose()
+      if(this.discSet[k].lod) {
+        this.discSet[k].lod.vao.dispose()
+        this.discSet[k].lod.elements.dispose()
+      }
     }
     this.sizeBuffer.dispose()
     if(this.lineColorBuffer) this.lineColorBuffer.dispose()
