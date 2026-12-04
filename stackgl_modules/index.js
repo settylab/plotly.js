@@ -21252,17 +21252,27 @@ function createScene(options) {
         }
       }
 
+      // AnnZarro: a hover that changes nothing in the picture needs no frame: the axis spikes are off and the
+      // hovered cloud is not drawn larger (highlightScale 1, as plotly sets it). The render callback alone
+      // then gives the hover label and events, as it does from the frame.
+      var e = spikes.enabled
+      var still = !e[0] && !e[1] && !e[2] && !!scene.onrender && pickFrameSeen &&
+                  (!prevObj || prevObj.highlightScale === 1) &&
+                  (!selection.object || selection.object.highlightScale === 1)
       if(prevObj && prevObj !== selection.object) {
         if(prevObj.highlight) {
           prevObj.highlight(null)
         }
-        dirty = true
+        dirty = dirty || !still
       }
       if(selection.object) {
         if(selection.object.highlight) {
           selection.object.highlight(selection.data)
         }
-        dirty = true
+        dirty = dirty || !still
+      }
+      if(still && !dirty && (prevObj || selection.object)) {
+        scene.onrender()
       }
 
       change = change || (selection.object !== prevObj)

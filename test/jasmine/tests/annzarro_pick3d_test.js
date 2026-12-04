@@ -272,6 +272,52 @@ describe('gl3d pick pass on demand', function() {
         .then(done, done.fail);
     });
 
+    it('a hover move draws no frame when the axis spikes are off, and gives the same events', function(done) {
+        function run(spikes) {
+            var L = layout();
+            ['xaxis', 'yaxis', 'zaxis'].forEach(function(a) { L.scene[a] = {showspikes: spikes}; });
+            var ev = [];
+            var frames = 0;
+            return Plotly.newPlot(gd, [cloud(3000)], L)
+            .then(delay(900))
+            .then(function() {
+                var o = glplot().objects[0];
+                var draw = o.draw;
+                o.draw = function() {
+                    frames++;
+                    return draw.apply(this, arguments);
+                };
+                gd.on('plotly_hover', function(e) { ev.push('hover:' + e.points[0].pointNumber); });
+                gd.on('plotly_unhover', function() { ev.push('unhover'); });
+                gd.on('plotly_click', function(e) { ev.push('click:' + e.points[0].pointNumber); });
+                return moves(PATH);
+            })
+            .then(function() { mouseEvent('mousedown', 305, 230, {buttons: 1}); })
+            .then(delay(60))
+            .then(function() { mouseEvent('mouseup', 305, 230); })
+            .then(delay(60))
+            .then(function() { return moves([[5, 5]]); })
+            .then(function() {
+                expect(document.querySelectorAll('g.hovertext').length).toBe(0);
+                return {ev: ev, frames: frames};
+            });
+        }
+        var off;
+        run(false)
+        .then(function(r) {
+            off = r;
+            expect(r.frames).toBe(0, 'no frame for the hover moves, the click and the unhover');
+            expect(r.ev.length).toBeGreaterThan(PATH.length);
+            expect(r.ev[r.ev.length - 1]).toBe('unhover');
+            return run(true);
+        })
+        .then(function(on) {
+            expect(on.frames).toBeGreaterThan(PATH.length - 1, 'with spikes every hover move draws a frame');
+            expect(off.ev).toEqual(on.ev);
+        })
+        .then(done, done.fail);
+    });
+
     it('a purge with a pending idle timer does not throw', function(done) {
         Plotly.newPlot(gd, [cloud(3000)], layout())
         .then(delay(50))
