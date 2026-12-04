@@ -21218,7 +21218,7 @@ function createScene(options) {
           ensurePick()
         }
 
-        for(var i=0; i<numPick && !scene.pickHold; ++i) {
+        for(var i=0; i<numPick && !scene.pickHold && !pickEmpty; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -21289,6 +21289,17 @@ function createScene(options) {
 
   var pickTimer = null
   var pickFrameSeen = false
+  var pickEmpty = false
+
+  // AnnZarro: true if some object that is drawn into a pick buffer can be picked
+  function anyPickable() {
+    for(var i=0; i<objects.length; ++i) {
+      if(pickBufferIds[i] >= 0 && objects[i].drawPick && !objects[i].noPick) {
+        return true
+      }
+    }
+    return false
+  }
 
   // AnnZarro: draw the pick buffers and read them back now, if they are out of date
   function ensurePick() {
@@ -21301,7 +21312,7 @@ function createScene(options) {
     }
     pickDirty = false
     renderPick()
-    if(scene.contextLost) {
+    if(scene.contextLost || pickEmpty) {
       return
     }
     for(var j=0; j<pickBuffers.length; ++j) {
@@ -21333,6 +21344,12 @@ function createScene(options) {
   //Render the scene for mouse picking
   function renderPick() {
     if(checkContextLoss()) {
+      return
+    }
+
+    // AnnZarro: nothing can be picked (every trace has hoverinfo 'skip'): no pass, and no query reads the buffers
+    pickEmpty = !anyPickable()
+    if(pickEmpty) {
       return
     }
 
@@ -23868,6 +23885,9 @@ proto.update = function(options) {
 
   //Set dirty flag
   this.dirty = true
+
+  // AnnZarro: a cloud that is never picked (hoverinfo 'skip'). The scene draws no pick pass when no object can be picked.
+  if('pick' in options) this.noPick = options.pick === false
 
   //Create new buffers
   var points = options.position

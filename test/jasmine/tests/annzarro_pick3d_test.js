@@ -180,6 +180,57 @@ describe('gl3d pick pass on demand', function() {
         .then(done, done.fail);
     });
 
+    it('draws no pick pass when every trace has hoverinfo skip', function(done) {
+        var trail;
+        Plotly.newPlot(gd, [cloud(3000, {hoverinfo: 'skip'}), cloud(3000, {hoverinfo: 'skip'}, 7)], layout())
+        .then(delay(900))
+        .then(function() {
+            trail = hoverTrail();
+            expect(draws()).toBe(0);
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(700))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            expect(draws()).toBe(0);
+            expect(trail.length).toBe(0);
+            // a pickable trace brings the pass back
+            return Plotly.restyle(gd, {hoverinfo: 'all'}, [1]);
+        })
+        .then(delay(300))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            expect(draws()).toBeGreaterThan(0);
+            expect(trail.length).toBeGreaterThan(0);
+            trail.forEach(function(p) { expect(p.charAt(0)).toBe('1'); });
+        })
+        .then(done, done.fail);
+    });
+
+    it('a skip trace in a mixed scene is still drawn into the pick buffer and hides the points behind it', function(done) {
+        // a wall of skip points in front of a pickable wall, seen along x
+        function wall(xv, extra) {
+            var t = cloud(4000, extra);
+            for(var i = 0; i < 4000; i++) t.x[i] = xv;
+            t.marker.size = 14;
+            return t;
+        }
+        var L = layout();
+        L.scene.camera.eye = {x: 2, y: 0, z: 0};
+        var trail;
+        Plotly.newPlot(gd, [wall(0), wall(1, {hoverinfo: 'skip'})], L)
+        .then(delay(900))
+        .then(function() {
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(draws()).toBe(1);
+            expect(trail.length).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
     it('a purge with a pending idle timer does not throw', function(done) {
         Plotly.newPlot(gd, [cloud(3000)], layout())
         .then(delay(50))
