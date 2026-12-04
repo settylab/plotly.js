@@ -1,0 +1,1 @@
+- Add `scene.oit` to blend translucent `scatter3d` markers by depth in place of draw order [[#XXXX](https://github.com/plotly/plotly.js/pull/XXXX)]

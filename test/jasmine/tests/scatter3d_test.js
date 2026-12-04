@@ -345,4 +345,201 @@ describe('Test scatter3d interactions:', function() {
         })
         .then(done, done.fail);
     });
+
+    describe('order independent transparency', function() {
+        // a red marker at z=+0.5 and a blue marker at z=-0.5 on the line of sight
+        function plot(eyez, opacity, oit) {
+            const scene = {
+                xaxis: { range: [-1, 1], visible: false },
+                yaxis: { range: [-1, 1], visible: false },
+                zaxis: { range: [-1, 1], visible: false },
+                bgcolor: 'white',
+                aspectmode: 'cube',
+                camera: {
+                    eye: { x: 0, y: 0, z: eyez },
+                    up: { x: 0, y: 1, z: 0 },
+                    projection: { type: 'orthographic' }
+                }
+            };
+            if (oit) scene.oit = oit;
+            return Plotly.react(
+                gd,
+                [
+                    {
+                        type: 'scatter3d',
+                        mode: 'markers',
+                        x: [0, 0],
+                        y: [0, 0],
+                        z: [0.5, -0.5],
+                        marker: { size: 60, opacity: opacity, color: ['red', 'blue'], line: { width: 0 } }
+                    }
+                ],
+                {
+                    width: 400,
+                    height: 400,
+                    margin: { l: 0, r: 0, t: 0, b: 0 },
+                    paper_bgcolor: 'white',
+                    uirevision: Math.random(),
+                    scene: scene
+                }
+            ).then(delay(400));
+        }
+
+        const glplot = () => gd._fullLayout.scene._scene.glplot;
+        const status = () => gd._fullLayout.scene._scene.getOITStatus();
+
+        function readPixels() {
+            const gl = glplot().gl;
+            glplot().redraw();
+            const px = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+            gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return px;
+        }
+
+        // mean colour of the 11 by 11 pixels at the centre
+        function centre() {
+            const gl = glplot().gl;
+            glplot().redraw();
+            const px = new Uint8Array(11 * 11 * 4);
+            gl.readPixels((gl.drawingBufferWidth / 2 | 0) - 5, (gl.drawingBufferHeight / 2 | 0) - 5, 11, 11, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            const mean = [0, 0, 0];
+            for (let i = 0; i < 121; i++) for (let c = 0; c < 3; c++) mean[c] += px[4 * i + c] / 121;
+            return mean;
+        }
+
+        function expectNear(got, want) {
+            for (let i = 0; i < 3; i++) expect(got[i]).toBeCloseTo(want[i], -0.8, 'channel ' + i + ': ' + got + ' vs ' + want);
+        }
+
+        afterEach(function() {
+            window.__plotlyOITTestHooks = null;
+        });
+
+        it('@gl scene.oit auto orders red over blue from either side', function(done) {
+            plot(2.5, 0.5, 'auto')
+                .then(function() {
+                    expect(status().mode).toBe('D');
+                    expectNear(centre(), [192, 64, 128]);
+                    return plot(-2.5, 0.5, 'auto');
+                })
+                .then(function() {
+                    expectNear(centre(), [128, 64, 192]);
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto gives the exact over operator at opacity 0.3 and 0.8', function(done) {
+            plot(2.5, 0.3, 'auto')
+                .then(function() {
+                    expectNear(centre(), [201, 125, 179]);
+                    return plot(2.5, 0.8, 'auto');
+                })
+                .then(function() {
+                    expectNear(centre(), [214, 10, 51]);
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit off blends in draw order and opaque scenes skip the new passes', function(done) {
+            plot(2.5, 0.5)
+                .then(function() {
+                    expect(status().mode).toBe('legacy');
+                    expect(status().reason).toBe('off');
+                    expectNear(centre(), [128, 64, 192]);
+                    return plot(2.5, 1, 'auto');
+                })
+                .then(function() {
+                    expect(status().mode).toBe('none');
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto falls back to the draw order pass without float render targets', function(done) {
+            let off;
+            const events = [];
+            plot(2.5, 0.5, 'off')
+                .then(function() {
+                    off = readPixels();
+                    window.__plotlyOITTestHooks = { disableExt: ['WEBGL_color_buffer_float', 'EXT_color_buffer_half_float'] };
+                    gd.on('plotly_oitstatus', (s) => events.push(s));
+                    glplot().resetOIT();
+                    glplot().setOIT('auto');
+                })
+                .then(delay(200))
+                .then(function() {
+                    expect(status().mode).toBe('legacy');
+                    expect(status().tier).toBe(4);
+                    expect(status().reason).toBe('no-float-target');
+                    expect(events.length).toBeGreaterThan(0);
+                    const px = readPixels();
+                    let diff = 0;
+                    for (let i = 0; i < px.length; i++) if (px[i] !== off[i]) diff++;
+                    expect(diff).toBe(0, 'the last tier must equal the draw order pixels');
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto falls back when the render targets cannot be allocated', function(done) {
+            plot(2.5, 0.5, 'off')
+                .then(function() {
+                    window.__plotlyOITTestHooks = { failAlloc: true };
+                    glplot().resetOIT();
+                    glplot().setOIT('auto');
+                })
+                .then(delay(200))
+                .then(function() {
+                    expect(status().mode).toBe('legacy');
+                    expect(status().reason).toBe('alloc-failed');
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto uses global depth nodes without MIN blending', function(done) {
+            window.__plotlyOITTestHooks = { disableExt: ['EXT_blend_minmax'] };
+            plot(2.5, 0.5, 'auto')
+                .then(function() {
+                    expect(status().mode).toBe('D2');
+                    expect(status().reason).toBe('no-minmax-anchor');
+                    expectNear(centre(), [192, 64, 128]);
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto without multiple render targets takes extra passes for the same picture', function(done) {
+            let ref;
+            plot(2.5, 0.5, 'auto')
+                .then(function() {
+                    ref = readPixels();
+                    window.__plotlyOITTestHooks = { disableExt: ['WEBGL_draw_buffers'] };
+                    glplot().resetOIT();
+                    glplot().setOIT('auto');
+                })
+                .then(delay(200))
+                .then(function() {
+                    expect(status().mrt).toBe(false);
+                    expect(status().passes).toBeGreaterThan(3);
+                    const px = readPixels();
+                    let worst = 0;
+                    for (let i = 0; i < px.length; i++) worst = Math.max(worst, Math.abs(px[i] - ref[i]));
+                    expect(worst).not.toBeGreaterThan(1);
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit switches at run time and emits plotly_oitstatus', function(done) {
+            const modes = [];
+            plot(2.5, 0.5, 'off')
+                .then(function() {
+                    gd.on('plotly_oitstatus', (s) => modes.push(s.mode));
+                    return Plotly.relayout(gd, 'scene.oit', 'auto');
+                })
+                .then(delay(300))
+                .then(function() {
+                    expect(status().mode).toBe('D');
+                    expect(modes).toContain('D');
+                    expectNear(centre(), [192, 64, 128]);
+                })
+                .then(done, done.fail);
+        });
+    });
 });
