@@ -424,10 +424,12 @@ describe('end-to-end scattergl tests', function() {
                 [1, 0, 0, 1]
             ]);
 
-            // AnnZarro: Float32 x and y of a markers-only trace give Float32 positions
-            expect(opts.positions instanceof Float32Array).toBe(true);
-            expect(Array.from(opts.positions))
-                .toBeCloseToArray([1, 1, 2, 2, 3, 1]);
+            // AnnZarro: Float32 x and y of a markers-only trace are passed as they are
+            expect(opts.positions.x).toBe(gd._fullData[0].x);
+            expect(opts.positions.y).toBe(gd._fullData[0].y);
+            expect(Array.from(opts.positions.x)).toBeCloseToArray([1, 2, 3]);
+            expect(Array.from(opts.positions.y)).toBeCloseToArray([1, 2, 1]);
+            expect(opts.positions.count).toBe(3);
         })
         .then(done, done.fail);
     });
