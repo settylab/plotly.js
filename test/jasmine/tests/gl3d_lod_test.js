@@ -222,6 +222,34 @@ describe('gl-scatter3d strided discs', () => {
             .then(done, done.fail);
     });
 
+    it('@gl draws a thinned translucent cloud about as dense as the full one with scene.oit auto', (done) => {
+        const mean = (px) => {
+            let sum = 0;
+            for (let i = 0; i < px.length; i += 4) sum += px[i + 1];
+            return sum / (px.length / 4);
+        };
+        Plotly.newPlot(
+            gd,
+            [trace3d(40000, 1, { marker: { size: 6, color: 'red', opacity: 0.2, line: { width: 0 } } })],
+            { width: 400, height: 300, scene: { bgcolor: '#ffffff', markerrender: 'disc', oit: 'auto' } }
+        )
+            .then(() => {
+                const objs = glplot().objects;
+                expect(gd._fullLayout.scene._scene.getOITStatus().mode).toBe('D');
+                expect(objs[0].lodPoints()).toBe(40000);
+                frame();
+                // green is 255 on the background and 0 under an opaque red cover
+                const full = mean(pixels());
+                objs[0].lodStride = 8;
+                frame();
+                const thin = mean(pixels());
+                // an eighth of the discs at the same alpha would leave most of the cover out
+                expect(full).toBeLessThan(235);
+                expect(Math.abs(thin - full)).toBeLessThan(6);
+            })
+            .then(done, done.fail);
+    });
+
     it('@gl never thins the pick pass, and has no discs to thin for glyph markers', (done) => {
         let log;
         Plotly.newPlot(gd, [trace3d(1000, 1), trace3d(300, 4, { marker: { size: 4, symbol: 'square' } })], {
