@@ -899,3 +899,441 @@ describe('Test scatter3d interactions:', function() {
         });
     });
 });
+
+describe('Test scatter3d typed positions:', function() {
+    var DISC = {scene: {markerrender: 'disc'}};
+
+    function f32(n, seed) {
+        var a = new Float32Array(n);
+        var s = seed;
+        for(var i = 0; i < n; i++) {
+            s = (s * 1664525 + 1013904223) >>> 0;
+            a[i] = s / 4294967296;
+        }
+        return a;
+    }
+
+    function cloud10(n, extra, seed) {
+        seed = seed || 0;
+        var t = {type: 'scatter3d', mode: 'markers', x: f32(n, 1 + seed), y: f32(n, 2 + seed), z: f32(n, 3 + seed),
+            marker: {size: 10, color: 'blue', line: {width: 0}}};
+        for(var k in extra) t[k] = extra[k];
+        return t;
+    }
+
+    describe('scatter3d flat typed positions', function() {
+        var gd;
+
+        beforeEach(function() { gd = createGraphDiv(); });
+        afterEach(function() {
+            Plotly.purge(gd);
+            destroyGraphDiv();
+        });
+
+        function cloud(n, extra) {
+            var t = {type: 'scatter3d', mode: 'markers', x: f32(n, 1), y: f32(n, 2), z: f32(n, 3),
+                marker: {size: 4, color: 'blue', line: {width: 0}}};
+            for(var k in extra) t[k] = extra[k];
+            return t;
+        }
+        function obj(i) { return gd._fullLayout.scene._scene.traces[gd._fullData[i].uid].scatterPlot; }
+
+        it('@gl draws typed x, y and z from one Float32Array with constant colour and size', function(done) {
+            Plotly.newPlot(gd, [cloud(1000)], DISC)
+            .then(function() {
+                var o = obj(0);
+                expect(o.discActive).toBe(true);
+                expect(o.points instanceof Float32Array).toBe(true);
+                expect(o.points.length).toBe(3000);
+                expect(o.discConst).toBeTruthy();
+                expect(o.discConst.noPick).toBe(false);
+                expect(o.vertexCount).toBe(1000);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl drops NaN points and keeps the original index for picking', function(done) {
+            var t = cloud(10);
+            t.x[3] = NaN;
+            Plotly.newPlot(gd, [t], DISC)
+            .then(function() {
+                var o = obj(0);
+                expect(o.pointCount).toBe(10);
+                expect(o.vertexCount).toBe(9);
+                var sel = {id: o.pickId, value: [0, 0, 7]};
+                var r = o.pick(sel);
+                expect(r.index).toBe(7);
+                expect(r.position[1]).toBe(o.points[22]);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl keeps neither pick ids nor positions for hoverinfo skip', function(done) {
+            Plotly.newPlot(gd, [cloud(1000, {hoverinfo: 'skip'})], DISC)
+            .then(function() {
+                var o = obj(0);
+                expect(o.discConst.noPick).toBe(true);
+                expect(o.points).toBe(null);
+                expect(o.pick({id: o.pickId, value: [0, 0, 1]})).toBe(null);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl falls back to per-point arrays for per-point colours and other symbols', function(done) {
+            var c = [];
+            for(var i = 0; i < 100; i++) c.push(i % 2 ? 'red' : 'blue');
+            Plotly.newPlot(gd, [
+                cloud(100, {marker: {color: c, size: 4, line: {width: 0}}}),
+                cloud(100, {marker: {symbol: 'square', size: 4, color: 'red', line: {width: 0}}})
+            ], DISC)
+            .then(function() {
+                expect(obj(0).discActive).toBe(true);
+                expect(obj(0).discConst).toBe(null);
+                expect(Array.isArray(obj(0).points)).toBe(true);
+                expect(obj(1).discActive).toBe(false);
+                expect(Array.isArray(obj(1).points)).toBe(true);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl draws typed arrays as glyphs with the default markerrender', function(done) {
+            Plotly.newPlot(gd, [cloud(100)])
+            .then(function() {
+                expect(gd._fullLayout.scene.markerrender).toBe('glyph');
+                expect(obj(0).discActive).toBe(false);
+                expect(obj(0).flatState).toBe(null);
+                expect(Array.isArray(obj(0).points)).toBe(true);
+                expect(obj(0).points.length).toBe(100);
+                return Plotly.restyle(gd, 'marker.color', 'red');
+            })
+            .then(function() {
+                expect(obj(0).positionsMissing).toBe(false);
+                expect(obj(0).points.length).toBe(100);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl takes the per-point path for plain arrays', function(done) {
+            var t = cloud(100);
+            t.x = Array.from(t.x);
+            Plotly.newPlot(gd, [t], DISC)
+            .then(function() {
+                expect(Array.isArray(obj(0).points)).toBe(true);
+                expect(obj(0).discConst).toBe(null);
+            })
+            .then(done, done.fail);
+        });
+    });
+
+    describe('scatter3d typed bounds, one scan', function() {
+        var gd;
+
+        beforeEach(function() { gd = createGraphDiv(); });
+        afterEach(function() {
+            Plotly.purge(gd);
+            destroyGraphDiv();
+        });
+
+        function cloud(n, seed) {
+            return {type: 'scatter3d', mode: 'markers', x: f32(n, seed), y: f32(n, seed + 1), z: f32(n, seed + 2),
+                marker: {size: 4, color: 'blue', line: {width: 0}}};
+        }
+        function scene() { return gd._fullLayout.scene._scene; }
+        function obj(i) { return scene().traces[gd._fullData[i].uid].scatterPlot; }
+        // the bounds the per-point path gives: the finite points, scaled as doubles
+        function expected(t, len) {
+            var s = scene().dataScale;
+            var lo = [Infinity, Infinity, Infinity];
+            var hi = [-Infinity, -Infinity, -Infinity];
+            for(var i = 0; i < len; i++) {
+                var p = [t.x[i] * s[0], t.y[i] * s[1], t.z[i] * s[2]];
+                if(isFinite(p[0]) && isFinite(p[1]) && isFinite(p[2])) {
+                    for(var d = 0; d < 3; d++) {
+                        if(p[d] < lo[d]) lo[d] = p[d];
+                        if(p[d] > hi[d]) hi[d] = p[d];
+                    }
+                }
+            }
+            return [lo, hi];
+        }
+
+        it('@gl gives the bounds of the per-point path for finite data, NaN data and arrays of unequal length', function(done) {
+            var a = cloud(500, 1);
+            var b = cloud(500, 11);
+            b.y[7] = NaN;
+            b.x[499] = 50;
+            b.z[499] = NaN;
+            var c = cloud(300, 21);
+            c.x = f32(400, 31);
+            Plotly.newPlot(gd, [a, b, c], DISC)
+            .then(function() {
+                expect(gd._fullData[0]._typedBounds).toBeTruthy();
+                expect(gd._fullData[1]._typedBounds).toBe(null, 'a trace with a NaN keeps its own scan');
+                expect(gd._fullData[2]._typedBounds).toBeUndefined('unequal lengths keep the scan per axis');
+                expect(obj(0).bounds).toEqual(expected(a, 500));
+                expect(obj(1).bounds).toEqual(expected(b, 500));
+                expect(obj(2).bounds).toEqual(expected(c, 300));
+                // the scene's scale counts every finite coordinate, as before: x = 50 of the point whose z is NaN
+                expect(scene().dataScale[0]).toBeCloseTo(1 / 50, 3);
+                expect(obj(0).vertexCount).toBe(500);
+                expect(obj(1).vertexCount).toBe(498);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl keeps the scan while the same buffer ranges and datarevision come again', function(done) {
+            var a = cloud(500, 1);
+            var first;
+            function scan() { return scene()._typedBounds[gd._fullData[0].uid]; }
+            Plotly.newPlot(gd, [a], {datarevision: 1, scene: {markerrender: 'disc'}})
+            .then(function() {
+                first = scan();
+                return Plotly.restyle(gd, 'marker.color', 'red');
+            })
+            .then(function() {
+                expect(scan()).toBe(first);
+                // new view objects of the same range are the same data
+                return Plotly.restyle(gd, {x: [a.x.subarray(0)], y: [a.y.subarray(0)], z: [a.z.subarray(0)]});
+            })
+            .then(function() {
+                expect(scan()).toBe(first);
+                a.x[3] = 9;
+                return Plotly.relayout(gd, 'datarevision', 2);
+            })
+            .then(function() {
+                expect(scan()).not.toBe(first);
+                expect(scan().hi[0]).toBe(9);
+                first = scan();
+                return Plotly.restyle(gd, {x: [f32(500, 77)]});
+            })
+            .then(function() {
+                expect(scan()).not.toBe(first);
+                expect(scan().hi[0]).toBeLessThan(1);
+            })
+            .then(done, done.fail);
+        });
+    });
+
+    describe('scatter3d positions kept across edits', function() {
+        var gd;
+        var N = 2000;
+
+        beforeEach(function() { gd = createGraphDiv(); });
+        afterEach(function() {
+            Plotly.purge(gd);
+            destroyGraphDiv();
+        });
+
+        function scene() { return gd._fullLayout.scene._scene; }
+        function obj(i) { return scene().traces[gd._fullData[i].uid].scatterPlot; }
+        function layout() {
+            return {width: 600, height: 400, margin: {l: 0, r: 0, t: 0, b: 0}, showlegend: false, scene: {markerrender: 'disc'}};
+        }
+        // bytes given to the GPU by a step
+        function uploaded(step) {
+            var gl = scene().glplot.gl;
+            var bytes = 0;
+            var bd = gl.bufferData;
+            var bsd = gl.bufferSubData;
+            gl.bufferData = function(t, d) {
+                if(d && d.byteLength) bytes += d.byteLength;
+                return bd.apply(this, arguments);
+            };
+            gl.bufferSubData = function(t, o, d) {
+                if(d && d.byteLength) bytes += d.byteLength;
+                return bsd.apply(this, arguments);
+            };
+            return Promise.resolve(step()).then(function() {
+                gl.bufferData = bd;
+                gl.bufferSubData = bsd;
+                return bytes;
+            });
+        }
+        function expectKept(step, msg) {
+            var before = obj(0).flatState.kept;
+            var buffer = obj(0).pointBuffer.handle;
+            return uploaded(step).then(function(bytes) {
+                // nothing per point (the first translucent frame makes the 24 bytes of a full-screen triangle)
+                expect(bytes).toBeLessThan(100, msg);
+                expect(obj(0).flatState.kept).toBe(before + 1, msg);
+                expect(obj(0).pointBuffer.handle).toBe(buffer, msg);
+                expect(obj(0).discActive).toBe(true, msg);
+            });
+        }
+        function expectSent(step, atLeast, msg) {
+            return uploaded(step).then(function(bytes) {
+                expect(bytes).not.toBeLessThan(atLeast, msg);
+                expect(obj(0).positionsMissing).toBe(false, msg);
+            });
+        }
+
+        [false, true].forEach(function(skip) {
+            var extra = skip ? {hoverinfo: 'skip'} : {};
+            var name = skip ? ' (hoverinfo skip)' : '';
+
+            it('@gl colour, size, opacity and layout edits upload nothing' + name, function(done) {
+                var a = cloud10(N, extra);
+                Plotly.newPlot(gd, [a, cloud10(N, extra, 7)], layout())
+                .then(function() {
+                    return expectKept(function() { return Plotly.restyle(gd, 'marker.color', 'red', [0]); }, 'colour');
+                })
+                .then(function() {
+                    expect(obj(0).discConst.color.slice(0, 3)).toEqual([1, 0, 0]);
+                    return expectKept(function() { return Plotly.restyle(gd, 'marker.size', 6); }, 'size');
+                })
+                .then(function() {
+                    expect(obj(0).discConst.size).not.toBe(10);
+                    return expectKept(function() { return Plotly.restyle(gd, 'marker.opacity', 0.5); }, 'opacity');
+                })
+                .then(function() {
+                    expect(obj(0).hasAlpha).toBe(true);
+                    return expectKept(function() { return Plotly.relayout(gd, 'scene.bgcolor', '#eee'); }, 'background');
+                })
+                .then(function() {
+                    // new view objects of the same buffer ranges are the same data
+                    return expectKept(function() {
+                        return Plotly.restyle(gd, {x: [a.x.subarray(0)], y: [a.y.subarray(0)], z: [a.z.subarray(0)]}, [0]);
+                    }, 'new views');
+                })
+                .then(function() {
+                    expect(obj(0).vertexCount).toBe(N);
+                    expect(obj(0).points === null).toBe(skip);
+                })
+                .then(done, done.fail);
+            });
+
+            it('@gl new data, a new scale, datarevision and other marker paths send the positions' + name, function(done) {
+                var a = cloud10(N, extra);
+                var P = 12 * N;
+                Plotly.newPlot(gd, [a], layout())
+                .then(function() {
+                    return expectSent(function() { return Plotly.restyle(gd, {x: [f32(N, 99)]}, [0]); }, P, 'new array');
+                })
+                .then(function() {
+                    expect(obj(0).flatState.kept).toBe(0);
+                    var x2 = f32(N, 99);
+                    x2[0] = 3;
+                    return expectSent(function() { return Plotly.restyle(gd, {x: [x2]}, [0]); }, P, 'new scale');
+                })
+                .then(function() {
+                    gd.data[0].y[5] = 0.123;
+                    return expectSent(function() { return Plotly.relayout(gd, 'datarevision', 5); }, P, 'datarevision');
+                })
+                .then(function() {
+                    expect(obj(0).flatState.kept).toBe(0);
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.line.width', 2); }, P, 'outline');
+                })
+                .then(function() {
+                    expect(obj(0).discOutline).toBe(true);
+                    // an outlined cloud keeps nothing
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.color', 'green'); }, P, 'colour with outline');
+                })
+                .then(function() {
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.line.width', 0); }, P, 'outline off');
+                })
+                .then(function() {
+                    var colours = [];
+                    for(var i = 0; i < N; i++) colours.push(i % 2 ? 'red' : 'blue');
+                    return expectSent(function() { return Plotly.restyle(gd, {'marker.color': [colours]}); }, P, 'colour array');
+                })
+                .then(function() {
+                    expect(obj(0).discConst).toBe(null);
+                    expect(obj(0).flatState).toBe(null);
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.color', 'blue'); }, P, 'back to one colour');
+                })
+                .then(function() {
+                    expect(obj(0).flatState.kept).toBe(0);
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.symbol', 'square'); }, P, 'glyph symbol');
+                })
+                .then(function() {
+                    expect(obj(0).discActive).toBe(false);
+                    return expectSent(function() { return Plotly.restyle(gd, 'marker.symbol', 'circle'); }, P, 'back to discs');
+                })
+                .then(function() {
+                    expect(obj(0).discActive).toBe(true);
+                    return expectSent(function() {
+                        return Plotly.restyle(gd, 'hoverinfo', skip ? 'all' : 'skip');
+                    }, skip ? 4 * N : 0, 'pick ids come and go with hoverinfo skip');
+                })
+                .then(function() {
+                    expect(obj(0).discConst.noPick).toBe(!skip);
+                    expect(obj(0).flatState.kept).toBe(0);
+                })
+                .then(done, done.fail);
+            });
+        });
+
+        it('@gl scene.datascale all: hiding a trace in the legend keeps the scale and the other positions', function(done) {
+            function wide() {
+                var t = cloud10(N, {}, 7);
+                t.x[0] = 4;
+                return t;
+            }
+            var scale;
+            var L = layout();
+            L.scene.datascale = 'all';
+            // the axes upload new ticks when the range changes, so this looks at the cloud's own buffers
+            function expectCloudKept(step, msg) {
+                var before = obj(0).flatState.kept;
+                var buffer = obj(0).pointBuffer.handle;
+                var update = obj(0).pointBuffer.update;
+                var uploads = 0;
+                obj(0).pointBuffer.update = function() {
+                    uploads++;
+                    return update.apply(this, arguments);
+                };
+                return Promise.resolve(step()).then(function() {
+                    expect(uploads).toBe(0, msg);
+                    expect(obj(0).flatState.kept).toBe(before + 1, msg);
+                    expect(obj(0).pointBuffer.handle).toBe(buffer, msg);
+                    obj(0).pointBuffer.update = update;
+                });
+            }
+            Plotly.newPlot(gd, [cloud10(N), wide()], L)
+            .then(function() {
+                scale = scene().dataScale.slice();
+                expect(scale[0]).toBeCloseTo(0.25, 2);
+                return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 'hide');
+            })
+            .then(function() {
+                expect(scene().dataScale).toEqual(scale);
+                expect(scene().glplot.objects.length).toBe(1);
+                return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', true, [1]); }, 'show');
+            })
+            .then(function() {
+                expect(scene().dataScale).toEqual(scale);
+                expect(scene().glplot.objects.length).toBe(2);
+                // the default: the visible traces set the scale
+                return Plotly.newPlot(gd, [cloud10(N), wide()], layout());
+            })
+            .then(function() {
+                expect(gd._fullLayout.scene.datascale).toBe('visible');
+                return expectSent(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 12 * N, 'hide, default');
+            })
+            .then(function() {
+                expect(scene().dataScale[0]).toBeCloseTo(1, 1);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl scene.datascale all keeps the scale for legendonly traces, and not for removed traces', function(done) {
+            function scale() { return scene().dataScale.slice(); }
+            Plotly.newPlot(gd, [
+                {type: 'scatter3d', mode: 'markers', x: [0, 1], y: [0, 1], z: [0, 1]},
+                {type: 'scatter3d', mode: 'markers', x: [0, 4], y: [0, 2], z: [0, 1]}
+            ], {scene: {datascale: 'all'}})
+            .then(function() {
+                expect(scale()).toEqual([1 / 4, 1 / 2, 1]);
+                return Plotly.restyle(gd, 'visible', 'legendonly', [1]);
+            })
+            .then(function() {
+                expect(scale()).toEqual([1 / 4, 1 / 2, 1]);
+                return Plotly.restyle(gd, 'visible', false, [1]);
+            })
+            .then(function() {
+                expect(scale()).toEqual([1, 1, 1]);
+            })
+            .then(done, done.fail);
+        });
+    });
+});

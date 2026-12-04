@@ -506,8 +506,74 @@ proto.recoverContext = function() {
 
 var axisProperties = [ 'xaxis', 'yaxis', 'zaxis' ];
 
+const rangeOf = (a) => ({ buffer: a.buffer, offset: a.byteOffset, length: a.length });
+const sameRange = (r, a) => r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
+
+/**
+ * Add the bounds of a scatter3d trace with typed x, y, and z on linear axes.
+ *
+ * One loop reads the three arrays. The scene keeps the result for the next plot call
+ * with the same buffer ranges and `layout.datarevision`. If every point is finite,
+ * `trace._typedBounds` gives the bounds to the conversion of the trace.
+ *
+ * @param scene - the scene
+ * @param trace - the full trace
+ * @param bounds - the bounds of the scene data, which this function extends
+ * @returns false if the trace needs the conversion of one value at a time
+ */
+function typedTraceBounds(scene, trace, bounds) {
+    const { x, y, z } = trace;
+    const layout = scene.fullSceneLayout;
+    if (trace.type !== 'scatter3d') return false;
+    if (!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return false;
+    if (layout.xaxis.type !== 'linear' || layout.yaxis.type !== 'linear' || layout.zaxis.type !== 'linear') return false;
+    const n = x.length;
+    if ((trace._xlength || n) !== n || (trace._ylength || n) !== n || (trace._zlength || n) !== n) return false;
+    if (y.length !== n || z.length !== n) return false;
+
+    const rev = scene.fullLayout.datarevision;
+    let b = scene._typedBounds?.[trace.uid];
+    if (!(b && b.n === n && b.rev === rev && sameRange(b.x, x) && sameRange(b.y, y) && sameRange(b.z, z))) {
+        let x0 = Infinity;
+        let x1 = -Infinity;
+        let y0 = Infinity;
+        let y1 = -Infinity;
+        let z0 = Infinity;
+        let z1 = -Infinity;
+        let finite = true;
+        for (let i = 0; i < n; i++) {
+            const u = x[i];
+            const v = y[i];
+            const w = z[i];
+            if (u - u === 0) {
+                if (u < x0) x0 = u;
+                if (u > x1) x1 = u;
+            } else finite = false;
+            if (v - v === 0) {
+                if (v < y0) y0 = v;
+                if (v > y1) y1 = v;
+            } else finite = false;
+            if (w - w === 0) {
+                if (w < z0) z0 = w;
+                if (w > z1) z1 = w;
+            } else finite = false;
+        }
+        b = { x: rangeOf(x), y: rangeOf(y), z: rangeOf(z), n, rev, lo: [x0, y0, z0], hi: [x1, y1, z1], finite };
+    }
+    if (scene._typedBoundsNext) scene._typedBoundsNext[trace.uid] = b;
+
+    for (let d = 0; d < 3; d++) {
+        if (b.lo[d] < bounds[0][d]) bounds[0][d] = b.lo[d];
+        if (b.hi[d] > bounds[1][d]) bounds[1][d] = b.hi[d];
+    }
+    trace._typedBounds = b.finite ? { x, y, z, lo: b.lo, hi: b.hi } : null;
+    return true;
+}
+
 function computeTraceBounds(scene, trace, bounds) {
     var fullSceneLayout = scene.fullSceneLayout;
+
+    if (typedTraceBounds(scene, trace, bounds)) return;
 
     for(var d = 0; d < 3; d++) {
         var axisName = axisProperties[d];
@@ -614,12 +680,17 @@ proto.plot = function(sceneData, fullLayout, layout) {
         [-Infinity, -Infinity, -Infinity]
     ];
 
+    scene._typedBoundsNext = {};
+    const legendOnly = fullSceneLayout.datascale === 'all';
     for(i = 0; i < sceneData.length; ++i) {
         data = sceneData[i];
-        if(data.visible !== true || data._length === 0) continue;
+        const counts = data.visible === true || (legendOnly && data.visible === 'legendonly');
+        if(!counts || data._length === 0) continue;
 
         computeTraceBounds(this, data, dataBounds);
     }
+    scene._typedBounds = scene._typedBoundsNext;
+    scene._typedBoundsNext = null;
     computeAnnotationBounds(this, dataBounds);
 
     var dataScale = [1, 1, 1];

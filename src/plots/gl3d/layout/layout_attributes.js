@@ -148,6 +148,19 @@ module.exports = {
             '*auto* is currently the same as *disc*.'
         ].join(' ')
     },
+    datascale: {
+        valType: 'enumerated',
+        values: ['visible', 'all'],
+        dflt: 'visible',
+        editType: 'plot',
+        description: [
+            'Determines which traces set the scale that the data of this scene is drawn at.',
+            'With *visible*, hiding or showing a trace that changes the extent of the data',
+            'changes the scale, and the positions of every trace are converted and uploaded again.',
+            'With *all*, traces that are hidden with `visible: *legendonly*` count as well,',
+            'so hiding and showing them leaves the positions of the other traces as they are.'
+        ].join(' ')
+    },
     dragmode: {
         valType: 'enumerated',
         values: ['orbit', 'turntable', 'zoom', 'pan', false],
