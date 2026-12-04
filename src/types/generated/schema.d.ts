@@ -13743,15 +13743,15 @@ export interface Scene {
      */
     hovermode?: 'closest' | false;
     /**
-     * Determines how translucent `scatter3d` markers blend. With *off*, the markers blend in draw order. The picture then depends on the order of the traces and of the points. With *auto*, the markers blend by depth and the draw order has no effect. This uses extra render passes and float render targets. The targets need memory in proportion to the size of the plot. If the graphics hardware lacks a feature, plotly.js falls back to *off*. The scene reports the result in `getOITStatus()` and in the `plotly_oitstatus` event.
-     * @default 'off'
-     */
-    oit?: 'off' | 'auto';
-    /**
      * Sets how circle markers of *scatter3d* traces are drawn. The symbols *circle* and *circle-open* have two forms. *glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default. *disc* draws each marker as one round point sprite. It needs far less memory and draws faster. The edge of a disc differs from the edge of a glyph by about one pixel. A marker with another symbol, a projection on the axes, or a size above the point size limit of the GPU is drawn as a glyph. *auto* is currently the same as *disc*.
      * @default 'glyph'
      */
     markerrender?: 'glyph' | 'disc' | 'auto';
+    /**
+     * Determines how translucent `scatter3d` markers blend. With *off*, the markers blend in draw order. The picture then depends on the order of the traces and of the points. With *auto*, the markers blend by depth and the draw order has no effect. This uses extra render passes and float render targets. The targets need memory in proportion to the size of the plot. If the graphics hardware lacks a feature, plotly.js falls back to *off*. The scene reports the result in `getOITStatus()` and in the `plotly_oitstatus` event.
+     * @default 'off'
+     */
+    oit?: 'off' | 'auto';
     /** Controls persistence of user-driven changes in camera attributes. Defaults to `layout.uirevision`. */
     uirevision?: any;
     xaxis?: {
