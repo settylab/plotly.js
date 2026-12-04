@@ -52,6 +52,12 @@ function handleGl3dDefaults(sceneLayoutIn, sceneLayoutOut, coerce, opts) {
 
     var bgcolor = coerce('bgcolor');
     coerce('oit');
+    // AnnZarro: `lod` is only supplied when the scene sets it
+    if(Lib.isPlainObject(sceneLayoutIn.lod) && coerce('lod.minpoints')) {
+        coerce('lod.budget');
+        coerce('lod.maxstride');
+        coerce('lod.settle');
+    }
     var bgColorCombined = Color.combine(bgcolor, opts.paper_bgcolor);
 
     var cameraKeys = ['up', 'center', 'eye'];

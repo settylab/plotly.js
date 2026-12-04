@@ -7424,6 +7424,38 @@
       false
      ]
     },
+    "lod": {
+     "budget": {
+      "description": "The markers a preview draws at most. The stride k is the smallest power of two, at least 2 and at most `maxstride`, that brings the markers within it.",
+      "dflt": 2500000,
+      "editType": "plot",
+      "min": 1,
+      "valType": "number"
+     },
+     "editType": "plot",
+     "maxstride": {
+      "description": "The largest stride of a preview.",
+      "dflt": 64,
+      "editType": "plot",
+      "min": 2,
+      "valType": "integer"
+     },
+     "minpoints": {
+      "description": "The number of `scatter3d` disc markers in the scene from which a frame in which the camera moved draws a preview: every k-th marker of every trace, with no pick pass, and all markers again `settle` milliseconds after the camera last moved. 0 turns it off. The graph emits `plotly_lod` when the state changes.",
+      "dflt": 0,
+      "editType": "plot",
+      "min": 0,
+      "valType": "number"
+     },
+     "role": "object",
+     "settle": {
+      "description": "How long after the last camera move every marker is drawn again, in milliseconds.",
+      "dflt": 150,
+      "editType": "plot",
+      "min": 0,
+      "valType": "number"
+     }
+    },
     "markerrender": {
      "description": "Determines how circle markers of *scatter3d* traces are drawn. *glyph* draws each marker from a vectorised glyph mesh (about 100 vertices per point). *disc* draws it as a single point sprite with a round cutout (one vertex per point), which needs far less memory and draws much faster. *auto* uses *disc* where it is supported and falls back to *glyph* otherwise (other symbols, a marker outline, projections on the axes, or a marker larger than the GPU point size limit).",
      "dflt": "auto",

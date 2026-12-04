@@ -995,3 +995,171 @@ describe('gl-scatter3d strided discs', function() {
         .then(done, done.fail);
     });
 });
+
+describe('gl3d scene.lod', function() {
+    var gd;
+    var events;
+
+    beforeEach(function() {
+        gd = createGraphDiv();
+        events = [];
+    });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function trace3d(n, seed, extra) {
+        var t = {type: 'scatter3d', mode: 'markers', x: f32(n, seed), y: f32(n, seed + 1), z: f32(n, seed + 2),
+            marker: {size: 4, color: 'red', line: {width: 0}}};
+        for(var k in extra) t[k] = extra[k];
+        return t;
+    }
+    function data() {
+        return [trace3d(1000, 1), trace3d(501, 4, {marker: {size: 4, color: 'blue', opacity: 0.5, line: {width: 0}}})];
+    }
+    function layout(lod) {
+        var scene = {bgcolor: '#ffffff', camera: {eye: {x: 1.5, y: 1.5, z: 1.5}}};
+        if(lod) scene.lod = JSON.parse(JSON.stringify(lod));
+        return {width: 400, height: 300, scene: scene};
+    }
+    var LOD = {minpoints: 1000, budget: 200, maxstride: 64, settle: 80};
+    function scene() { return gd._fullLayout.scene._scene; }
+    function glplot() { return scene().glplot; }
+    function wait(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+    function when(state) {
+        return new Promise(function(resolve, reject) {
+            var t0 = Date.now();
+            (function poll() {
+                if(scene().getLOD().state === state) resolve();
+                else if(Date.now() - t0 > 3000) reject(new Error('never ' + state + ', still ' + scene().getLOD().state));
+                else setTimeout(poll, 5);
+            })();
+        });
+    }
+    function watch3d() {
+        var gl = glplot().gl;
+        var log = {elements: [], arrays: []};
+        var de = gl.drawElements;
+        var da = gl.drawArrays;
+        gl.drawElements = function(mode, count) {
+            if(mode === gl.POINTS) log.elements.push(count);
+            return de.apply(gl, arguments);
+        };
+        gl.drawArrays = function(mode, first, count) {
+            if(mode === gl.POINTS) log.arrays.push(count);
+            return da.apply(gl, arguments);
+        };
+        log.reset = function() { log.elements = []; log.arrays = []; };
+        log.restore = function() { gl.drawElements = de; gl.drawArrays = da; };
+        return log;
+    }
+    function moveCamera(x) {
+        return Plotly.relayout(gd, {'scene.camera.eye': {x: x, y: 1.5, z: 1.5}});
+    }
+    function plot(lod, config) {
+        return Plotly.newPlot(gd, data(), layout(lod), config).then(function() {
+            gd.on('plotly_lod', function(e) { events.push(e); });
+        });
+    }
+
+    it('thins the discs while the camera moves, with no pick pass, and draws them all at rest', function(done) {
+        var log, picks;
+        plot(LOD)
+        .then(function() { return wait(800); })
+        .then(function() {
+            // at rest after the open every disc is drawn: 1501 discs, budget 200, stride 8
+            expect(gd._fullLayout.scene.lod).toEqual(LOD);
+            expect(scene().getLOD().state).toBe('full');
+            expect(scene().getLOD().stride).toBe(8);
+            expect(scene().getLOD().total).toBe(1501);
+            events.length = 0;
+            log = watch3d();
+            picks = glplot().pickStats.draws;
+            return moveCamera(1.7);
+        })
+        .then(function() { return when('preview'); })
+        .then(function() { return wait(30); })
+        .then(function() {
+            expect(glplot().pickHold).toBe(true);
+            expect(log.elements.length).toBeGreaterThan(1);
+            expect(log.elements.filter(function(c) { return c !== 125 && c !== 63; })).toEqual([]);
+            expect(log.arrays.length).toBe(0);
+            expect(events[0]).toEqual({subplot: 'scene', state: 'preview', stride: 8, shown: 188, total: 1501, reason: 'camera'});
+            // a second move restarts the wait
+            return moveCamera(1.9);
+        })
+        .then(function() { return wait(40); })
+        .then(function() {
+            expect(scene().getLOD().state).toBe('preview');
+            expect(glplot().pickStats.draws).toBe(picks);
+            log.reset();
+            return when('full');
+        })
+        .then(function() { return wait(30); })
+        .then(function() {
+            expect(glplot().pickHold).toBe(false);
+            expect(log.arrays.indexOf(1000)).not.toBe(-1);
+            expect(log.arrays.indexOf(501)).not.toBe(-1);
+            expect(events.map(function(e) { return e.state + ':' + e.reason; })).toEqual(['preview:camera', 'full:settle']);
+            // the pick pass follows the full frame, with every disc
+            return wait(300);
+        })
+        .then(function() {
+            expect(glplot().pickStats.draws).toBe(picks + 1);
+            expect(log.elements.filter(function(c) { return c !== 125 && c !== 63; })).toEqual([]);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('draws every disc at once on settle()', function(done) {
+        var log;
+        plot({minpoints: 1000, budget: 200, settle: 100000})
+        .then(function() { return wait(800); })
+        .then(function() { return moveCamera(1.7); })
+        .then(function() { return when('preview'); })
+        .then(function() {
+            log = watch3d();
+            scene().getLOD().settle();
+            expect(scene().getLOD().state).toBe('full');
+            expect(log.arrays.indexOf(1000)).not.toBe(-1);
+            expect(log.elements.length).toBe(0);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('is off without scene.lod, below minpoints and in a static plot', function(done) {
+        var log;
+        plot(null)
+        .then(function() { return wait(800); })
+        .then(function() {
+            expect(gd._fullLayout.scene.lod).toBeUndefined();
+            expect(scene().getLOD().state).toBe('off');
+            log = watch3d();
+            return moveCamera(1.7);
+        })
+        .then(function() { return wait(150); })
+        .then(function() {
+            expect(log.elements.length).toBe(0);
+            expect(log.arrays.indexOf(1000)).not.toBe(-1);
+            expect(events.length).toBe(0);
+            expect(glplot().pickHold).toBe(false);
+            log.restore();
+            return plot({minpoints: 5000, budget: 200});
+        })
+        .then(function() { return wait(800); })
+        .then(function() { return moveCamera(1.7); })
+        .then(function() { return wait(150); })
+        .then(function() {
+            expect(scene().getLOD().state).toBe('off');
+            expect(scene().getLOD().total).toBe(1501);
+            return plot(LOD, {staticPlot: true});
+        })
+        .then(function() {
+            expect(glplot().lod).toBe(null);
+        })
+        .then(done, done.fail);
+    });
+});

@@ -191,6 +191,45 @@ module.exports = {
             '*off* always uses the legacy pass.'
         ].join(' ')
     },
+    lod: {
+        minpoints: {
+            valType: 'number',
+            min: 0,
+            dflt: 0,
+            editType: 'plot',
+            description: [
+                'The number of `scatter3d` disc markers in the scene from which a frame in which the',
+                'camera moved draws a preview: every k-th marker of every trace, with no pick pass,',
+                'and all markers again `settle` milliseconds after the camera last moved.',
+                '0 turns it off. The graph emits `plotly_lod` when the state changes.'
+            ].join(' ')
+        },
+        budget: {
+            valType: 'number',
+            min: 1,
+            dflt: 2500000,
+            editType: 'plot',
+            description: [
+                'The markers a preview draws at most. The stride k is the smallest power of two,',
+                'at least 2 and at most `maxstride`, that brings the markers within it.'
+            ].join(' ')
+        },
+        maxstride: {
+            valType: 'integer',
+            min: 2,
+            dflt: 64,
+            editType: 'plot',
+            description: 'The largest stride of a preview.'
+        },
+        settle: {
+            valType: 'number',
+            min: 0,
+            dflt: 150,
+            editType: 'plot',
+            description: 'How long after the last camera move every marker is drawn again, in milliseconds.'
+        },
+        editType: 'plot'
+    },
     uirevision: {
         valType: 'any',
         editType: 'none',

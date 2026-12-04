@@ -302,7 +302,20 @@ proto.initializeGLPlot = function() {
     scene.glplot._oitRequested = scene.fullSceneLayout.oit;
     scene.glplot.setOIT(scene.fullSceneLayout.oit);
 
+    // AnnZarro: level of detail while the camera moves (never for a static scene: an image shows every point)
+    scene.glplot.onlod = function(state) {
+        var gd = scene.graphDiv;
+        if(gd && gd.emit) gd.emit('plotly_lod', Lib.extendFlat({subplot: scene.id}, state));
+    };
+    scene.glplot.lod = scene.staticMode ? null : scene.fullSceneLayout.lod;
+
     return true;
+};
+
+// level of detail while the camera moves: {state: 'off' | 'preview' | 'full', stride, shown, total, settle()}
+proto.getLOD = function() {
+    var glplot = this.glplot;
+    return Lib.extendFlat({settle: glplot.lodSettle}, glplot.lodState);
 };
 
 // order independent transparency status: {mode, tier, reason, format, mrt, nodes, passes, ...}
@@ -682,6 +695,9 @@ proto.plot = function(sceneData, fullLayout, layout) {
 
     // Update scene background
     scene.glplot.setClearColor(str2RGBAarray(fullSceneLayout.bgcolor));
+
+    // Update the level of detail of camera moves
+    scene.glplot.lod = scene.staticMode ? null : fullSceneLayout.lod;
 
     // Update order independent transparency mode
     if(scene.glplot.setOIT && scene.glplot._oitRequested !== fullSceneLayout.oit) {
