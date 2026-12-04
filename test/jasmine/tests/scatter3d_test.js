@@ -349,7 +349,7 @@ describe('Test scatter3d interactions:', function() {
 
     describe('order independent transparency', function() {
         // a red marker at z=+0.5 and a blue marker at z=-0.5 on the line of sight
-        function plot(eyez, opacity, oit) {
+        function plot(eyez, opacity, oit, markerrender) {
             const scene = {
                 xaxis: { range: [-1, 1], visible: false },
                 yaxis: { range: [-1, 1], visible: false },
@@ -363,6 +363,7 @@ describe('Test scatter3d interactions:', function() {
                 }
             };
             if (oit) scene.oit = oit;
+            if (markerrender) scene.markerrender = markerrender;
             return Plotly.react(
                 gd,
                 [
@@ -424,6 +425,22 @@ describe('Test scatter3d interactions:', function() {
                     return plot(-2.5, 0.5, 'auto');
                 })
                 .then(function() {
+                    expectNear(centre(), [128, 64, 192]);
+                })
+                .then(done, done.fail);
+        });
+
+        it('@gl scene.oit auto orders red over blue from either side for disc markers', function(done) {
+            const disc = () => gd._fullLayout.scene._scene.traces[gd._fullData[0].uid].scatterPlot.discActive;
+            plot(2.5, 0.5, 'auto', 'disc')
+                .then(function() {
+                    expect(disc()).toBe(true);
+                    expect(status().mode).toBe('D');
+                    expectNear(centre(), [192, 64, 128]);
+                    return plot(-2.5, 0.5, 'auto', 'disc');
+                })
+                .then(function() {
+                    expect(disc()).toBe(true);
                     expectNear(centre(), [128, 64, 192]);
                 })
                 .then(done, done.fail);
