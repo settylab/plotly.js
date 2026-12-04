@@ -1834,6 +1834,38 @@ describe('Test gl3d pick pass:', function() {
         .then(done, done.fail);
     });
 
+    it('@gl a disc trace of typed positions above the pick id range keeps no hover positions', function(done) {
+        var convert = require('../../../src/traces/scatter3d/convert');
+        var max = convert.maxPickPoints;
+        convert.maxPickPoints = 2000;
+        spyOn(Lib, 'warn');
+        var trail;
+        var fig = layout();
+        fig.scene.markerrender = 'disc';
+        Plotly.newPlot(gd, [cloud(3000)], fig)
+        .then(delay(900))
+        .then(function() {
+            var trace = gd._fullLayout.scene._scene.traces[gd._fullData[0].uid];
+            var o = trace.scatterPlot;
+            expect(Lib.warn).toHaveBeenCalled();
+            expect(o.discActive).toBe(true);
+            expect(o.vertexCount).toBe(3000, 'the cloud is drawn');
+            expect(o.noPick).toBe(true);
+            expect(trace.dataPoints.length).toBe(0);
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(trail.length).toBe(0);
+            expect(draws()).toBe(0);
+        })
+        .then(function() { convert.maxPickPoints = max; }, function(e) {
+            convert.maxPickPoints = max;
+            throw e;
+        })
+        .then(done, done.fail);
+    });
+
     it('@gl a purge with a pending idle timer does not throw', function(done) {
         Plotly.newPlot(gd, [cloud(3000)], layout())
         .then(delay(50))
