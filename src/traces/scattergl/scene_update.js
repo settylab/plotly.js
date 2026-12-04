@@ -2,6 +2,7 @@
 
 var Lib = require('../../lib');
 const clearGlCanvases = require('../../lib/clear_gl_canvases');
+const { attachLod } = require('./lod');
 
 // make sure scene exists on subplot, return it
 module.exports = function sceneUpdate(gd, subplot) {
@@ -27,7 +28,7 @@ module.exports = function sceneUpdate(gd, subplot) {
         selectBatch: [],
         unselectBatch: [],
         // Sparse arrays by scene index. If hidden[i] is true, no draw shows the markers of trace i.
-        // visibleCount[i] replaces the point count of trace i where a caller counts visible points.
+        // visibleCount[i] replaces the point count of trace i for the level of detail.
         hidden: [],
         visibleCount: []
     };
@@ -120,8 +121,11 @@ module.exports = function sceneUpdate(gd, subplot) {
             require('../../plot_api/subroutines').redrawReglTraces(gd);
         };
 
+        attachLod(gd, subplot, scene);
+
         // remove scene resources
         scene.destroy = function destroy() {
+            scene.lod.cancel();
             if(scene.fill2d && scene.fill2d.destroy) scene.fill2d.destroy();
             if(scene.scatter2d && scene.scatter2d.destroy) scene.scatter2d.destroy();
             if(scene.error2d && scene.error2d.destroy) scene.error2d.destroy();
