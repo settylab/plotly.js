@@ -1185,6 +1185,46 @@ describe('scattergl Float32Array positions', () => {
         .then(done, done.fail);
     });
 
+    it('@gl builds the hover tree of a big trace in calc only when there is hover, else on first read', (done) => {
+        let n = 150000;
+        let x = f32(n, 16);
+        let y = f32(n, 17);
+        function lazy(i) { return typeof Object.getOwnPropertyDescriptor(stash(i), 'tree').get === 'function'; }
+        function hoverAt() {
+            Plotly.Fx.hover(gd, {xval: x[777], yval: y[777]});
+            return gd._hoverdata && gd._hoverdata[0].pointNumber;
+        }
+        let found;
+        Plotly.newPlot(gd, [trace(x, y), trace(Array.from(x.subarray(0, 100000)), Array.from(y.subarray(0, 100000)))], {hovermode: 'closest'})
+        .then(() => {
+            // With hover, calc builds the tree
+            expect(lazy(0)).toBe(false);
+            expect(lazy(1)).toBe(false);
+            expect(typeof stash(0).tree.range).toBe('function');
+            found = hoverAt();
+            expect(found).toBe(777);
+            return Plotly.react(gd, [trace(x, y, {hoverinfo: 'skip'}), trace(x, y)], {hovermode: 'closest'});
+        })
+        .then(() => {
+            expect(lazy(0)).toBe(true);
+            expect(lazy(1)).toBe(false);
+            Plotly.purge(gd);
+            return Plotly.newPlot(gd, [trace(x, y), trace(Array.from(x.subarray(0, 100000)), Array.from(y.subarray(0, 100000)))], {hovermode: false});
+        })
+        .then(() => {
+            expect(lazy(0)).toBe(true);
+            expect(lazy(1)).toBe(true);
+            // A relayout does not recalculate, so the first hover builds the tree
+            return Plotly.relayout(gd, {hovermode: 'closest'});
+        })
+        .then(() => {
+            expect(lazy(0)).toBe(true);
+            expect(hoverAt()).toBe(found);
+            expect(typeof stash(0).tree.range).toBe('function');
+        })
+        .then(done, done.fail);
+    });
+
     it('@gl keeps the fract32 half for doubles a float32 cannot hold', (done) => {
         Plotly.newPlot(gd, [trace([1000.0000001, 1000.0000002], [1, 2])])
         .then(() => {
