@@ -13734,6 +13734,11 @@ export interface Scene {
             z?: number;
         };
     };
+    /**
+     * Determines which traces set the scale that the data of this scene is drawn at. With *visible*, hiding or showing a trace that changes the extent of the data changes the scale, and the positions of every trace are converted and uploaded again. With *all*, traces that are hidden with `visible: *legendonly*` count as well, so hiding and showing them leaves the positions of the other traces as they are.
+     * @default 'visible'
+     */
+    datascale?: 'visible' | 'all';
     domain?: Domain;
     /** Determines the mode of drag interactions for this scene. */
     dragmode?: 'orbit' | 'turntable' | 'zoom' | 'pan' | false;

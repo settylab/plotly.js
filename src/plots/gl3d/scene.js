@@ -663,9 +663,11 @@ proto.plot = function(sceneData, fullLayout, layout) {
     ];
 
     scene._typedBoundsNext = {};
+    const legendOnly = fullSceneLayout.datascale === 'all';
     for(i = 0; i < sceneData.length; ++i) {
         data = sceneData[i];
-        if(data.visible !== true || data._length === 0) continue;
+        const counts = data.visible === true || (legendOnly && data.visible === 'legendonly');
+        if(!counts || data._length === 0) continue;
 
         computeTraceBounds(this, data, dataBounds);
     }

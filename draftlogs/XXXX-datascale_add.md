@@ -1,0 +1,1 @@
+- Add `scene.datascale` to let traces hidden in the legend keep the scale of a 3D scene, so that the positions of the other traces stay on the GPU [[#XXXX](https://github.com/plotly/plotly.js/pull/XXXX)]

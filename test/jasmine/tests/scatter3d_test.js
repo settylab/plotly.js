@@ -879,5 +879,78 @@ describe('Test scatter3d typed positions:', function() {
                 .then(done, done.fail);
             });
         });
+
+        it('@gl scene.datascale all: hiding a trace in the legend keeps the scale and the other positions', function(done) {
+            function wide() {
+                var t = cloud10(N, {}, 7);
+                t.x[0] = 4;
+                return t;
+            }
+            var scale;
+            var L = layout();
+            L.scene.datascale = 'all';
+            // the axes upload new ticks when the range changes, so this looks at the cloud's own buffers
+            function expectCloudKept(step, msg) {
+                var before = obj(0).flatState.kept;
+                var buffer = obj(0).pointBuffer.handle;
+                var update = obj(0).pointBuffer.update;
+                var uploads = 0;
+                obj(0).pointBuffer.update = function() {
+                    uploads++;
+                    return update.apply(this, arguments);
+                };
+                return Promise.resolve(step()).then(function() {
+                    expect(uploads).toBe(0, msg);
+                    expect(obj(0).flatState.kept).toBe(before + 1, msg);
+                    expect(obj(0).pointBuffer.handle).toBe(buffer, msg);
+                    obj(0).pointBuffer.update = update;
+                });
+            }
+            Plotly.newPlot(gd, [cloud10(N), wide()], L)
+            .then(function() {
+                scale = scene().dataScale.slice();
+                expect(scale[0]).toBeCloseTo(0.25, 2);
+                return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 'hide');
+            })
+            .then(function() {
+                expect(scene().dataScale).toEqual(scale);
+                expect(scene().glplot.objects.length).toBe(1);
+                return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', true, [1]); }, 'show');
+            })
+            .then(function() {
+                expect(scene().dataScale).toEqual(scale);
+                expect(scene().glplot.objects.length).toBe(2);
+                // the default: the visible traces set the scale
+                return Plotly.newPlot(gd, [cloud10(N), wide()], layout());
+            })
+            .then(function() {
+                expect(gd._fullLayout.scene.datascale).toBe('visible');
+                return expectSent(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 12 * N, 'hide, default');
+            })
+            .then(function() {
+                expect(scene().dataScale[0]).toBeCloseTo(1, 1);
+            })
+            .then(done, done.fail);
+        });
+
+        it('@gl scene.datascale all keeps the scale for legendonly traces, and not for removed traces', function(done) {
+            function scale() { return scene().dataScale.slice(); }
+            Plotly.newPlot(gd, [
+                {type: 'scatter3d', mode: 'markers', x: [0, 1], y: [0, 1], z: [0, 1]},
+                {type: 'scatter3d', mode: 'markers', x: [0, 4], y: [0, 2], z: [0, 1]}
+            ], {scene: {datascale: 'all'}})
+            .then(function() {
+                expect(scale()).toEqual([1 / 4, 1 / 2, 1]);
+                return Plotly.restyle(gd, 'visible', 'legendonly', [1]);
+            })
+            .then(function() {
+                expect(scale()).toEqual([1 / 4, 1 / 2, 1]);
+                return Plotly.restyle(gd, 'visible', false, [1]);
+            })
+            .then(function() {
+                expect(scale()).toEqual([1, 1, 1]);
+            })
+            .then(done, done.fail);
+        });
     });
 });
