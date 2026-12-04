@@ -476,6 +476,59 @@ describe('scatter3d positions kept across edits', function() {
         });
     });
 
+    it('scene.datascale all: hiding a trace in the legend keeps the scale and the other positions', function(done) {
+        function wide() {
+            var t = cloud(N, {}, 7);
+            t.x[0] = 4;
+            return t;
+        }
+        var scale;
+        var L = layout();
+        L.scene.datascale = 'all';
+        // the axes upload new ticks when the range changes, so this looks at the cloud's own buffers
+        function expectCloudKept(step, msg) {
+            var before = obj(0).flatState.kept;
+            var buffer = obj(0).pointBuffer.handle;
+            var update = obj(0).pointBuffer.update;
+            var uploads = 0;
+            obj(0).pointBuffer.update = function() {
+                uploads++;
+                return update.apply(this, arguments);
+            };
+            return Promise.resolve(step()).then(function() {
+                expect(uploads).toBe(0, msg);
+                expect(obj(0).flatState.kept).toBe(before + 1, msg);
+                expect(obj(0).pointBuffer.handle).toBe(buffer, msg);
+                obj(0).pointBuffer.update = update;
+            });
+        }
+        Plotly.newPlot(gd, [cloud(N), wide()], L)
+        .then(function() {
+            scale = scene().dataScale.slice();
+            expect(scale[0]).toBeCloseTo(0.25, 2);
+            return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 'hide');
+        })
+        .then(function() {
+            expect(scene().dataScale).toEqual(scale);
+            expect(scene().glplot.objects.length).toBe(1);
+            return expectCloudKept(function() { return Plotly.restyle(gd, 'visible', true, [1]); }, 'show');
+        })
+        .then(function() {
+            expect(scene().dataScale).toEqual(scale);
+            expect(scene().glplot.objects.length).toBe(2);
+            // the default: the visible traces set the scale
+            return Plotly.newPlot(gd, [cloud(N), wide()], layout());
+        })
+        .then(function() {
+            expect(gd._fullLayout.scene.datascale).toBe('visible');
+            return expectSent(function() { return Plotly.restyle(gd, 'visible', 'legendonly', [1]); }, 12 * N, 'hide, default');
+        })
+        .then(function() {
+            expect(scene().dataScale[0]).toBeCloseTo(1, 1);
+        })
+        .then(done, done.fail);
+    });
+
     it('a colour or opacity edit leaves the pick buffer as it is; a size edit does not', function(done) {
         var n0;
         var first;

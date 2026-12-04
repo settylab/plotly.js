@@ -704,9 +704,12 @@ proto.plot = function(sceneData, fullLayout, layout) {
 
     // the scans of typed traces that are plotted again (see typedTraceBounds)
     scene._typedBoundsNext = {};
+    // AnnZarro: with datascale 'all', traces hidden in the legend keep the
+    // scale (and so the positions of the other traces) as it is
+    var legendOnly = fullSceneLayout.datascale === 'all';
     for(i = 0; i < sceneData.length; ++i) {
         data = sceneData[i];
-        if(data.visible !== true || data._length === 0) continue;
+        if((data.visible !== true && !(legendOnly && data.visible === 'legendonly')) || data._length === 0) continue;
 
         computeTraceBounds(this, data, dataBounds);
     }
