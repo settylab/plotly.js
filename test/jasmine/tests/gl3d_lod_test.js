@@ -154,6 +154,74 @@ describe('gl-scatter3d strided discs', () => {
             .then(done, done.fail);
     });
 
+    it('@gl draws thinned translucent discs as dense as all of them, and thinned opaque discs as before', (done) => {
+        // no axes: only the discs are compared
+        const axis = { range: [0, 1], autorange: false, visible: false };
+        const layout = {
+            width: 400,
+            height: 300,
+            scene: { bgcolor: '#ffffff', markerrender: 'auto', xaxis: axis, yaxis: axis, zaxis: axis }
+        };
+        // 64 discs of opacity 0.1 on one place: 8 of them with the opacity of 8 discs each cover the same
+        const pile = {
+            type: 'scatter3d',
+            mode: 'markers',
+            x: new Float32Array(64).fill(0.5),
+            y: new Float32Array(64).fill(0.5),
+            z: new Float32Array(64).fill(0.5),
+            marker: { size: 30, color: 'red', opacity: 0.1, line: { width: 0 } }
+        };
+        const opaque = trace3d(1000, 1);
+        let at, full, thin;
+        // the camera glides to its place after a plot: wait until it rests
+        const rest = () => new Promise((r) => setTimeout(r, 700));
+        Plotly.newPlot(gd, [pile], layout)
+            .then(rest)
+            .then(() => {
+                expect(glplot().objects[0].lodPoints()).toBe(64);
+                frame();
+                full = pixels();
+                // the pixel with the most red over the white ground: the lowest green
+                at = 1;
+                for (let i = 1; i < full.length; i += 4) if (full[i] < full[at]) at = i;
+                expect(full[at]).toBeLessThan(40);
+
+                glplot().objects[0].lodStride = 8;
+                frame();
+                thin = pixels();
+                expect(Math.abs(thin[at] - full[at])).toBeLessThan(17);
+                // (without the denser alpha, 8 discs of opacity 0.1 leave the green at about 110)
+
+                return Plotly.react(gd, [opaque], layout);
+            })
+            .then(rest)
+            .then(() => {
+                const gl = glplot().gl;
+                glplot().objects.forEach((o) => {
+                    o.discA2C = false;
+                    o.lodStride = 16;
+                });
+                frame();
+                thin = pixels();
+                // the same thinned draw with the stride of the shader set to 1, which turns the denser alpha off:
+                // opaque discs have the same pixels
+                const u1f = gl.uniform1f;
+                let replaced = 0;
+                gl.uniform1f = function (loc, v) {
+                    if (v === 16) {
+                        replaced++;
+                        v = 1;
+                    }
+                    return u1f.call(gl, loc, v);
+                };
+                frame();
+                gl.uniform1f = u1f;
+                expect(replaced).toBeGreaterThan(0);
+                expect(differ3(pixels(), thin)).toBe(0);
+            })
+            .then(done, done.fail);
+    });
+
     it('@gl never thins the pick pass, and has no discs to thin for glyph markers', (done) => {
         let log;
         Plotly.newPlot(gd, [trace3d(1000, 1), trace3d(300, 4, { marker: { size: 4, symbol: 'square' } })], {

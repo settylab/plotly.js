@@ -217,7 +217,8 @@ describe('regl-scatter2d level of detail draws', () => {
                 strided = read();
                 clear();
                 log = watch(gd);
-                sc.drawStride(5);
+                // (plain: the opacity of the every 5th point as it is, to compare with the plain draw)
+                sc.drawStride(5, null, true);
                 // pieces of 1024, 1024, 952 and 1024, 476 points; the second starts at its point 1 (1025 in the group)
                 expect(
                     log.elements.map((e) => {
@@ -237,6 +238,65 @@ describe('regl-scatter2d level of detail draws', () => {
                     throw e;
                 }
             )
+            .then(done, done.fail);
+    });
+
+    it('@gl draws a thinned translucent group as dense as the full one, and a thinned opaque group as it is', (done) => {
+        let gl, sc;
+        function read() {
+            let px = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+            gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return px;
+        }
+        function clear() {
+            gd._fullLayout._glcanvas.each((d) => {
+                if (d.regl) d.regl.clear({ color: true, depth: true });
+            });
+        }
+        function every(n, k) {
+            const out = [];
+            for (let i = 0; i < n; i += k) out.push(i);
+            return out;
+        }
+        const layout = { width: 400, height: 300, xaxis: { range: [0, 1] }, yaxis: { range: [0, 1] } };
+        // 16 markers of opacity 0.05 on one place: 4 of them with the opacity of 4 markers each cover the same
+        const pile = {
+            type: 'scattergl',
+            mode: 'markers',
+            x: new Float32Array(16).fill(0.5),
+            y: new Float32Array(16).fill(0.5),
+            marker: { size: 40, color: 'red', opacity: 0.05 }
+        };
+        Plotly.newPlot(gd, [pile], layout)
+            .then(() => {
+                sc = scatter();
+                gl = gd._fullLayout._glcanvas.data()[0].regl._gl;
+                const full = read();
+                // the pixel with the most cover
+                let at = 3;
+                for (let i = 3; i < full.length; i += 4) if (full[i] > full[at]) at = i;
+                expect(full[at]).toBeGreaterThan(100);
+
+                clear();
+                sc.drawStride(4);
+                const dense = read()[at];
+                expect(Math.abs(dense - full[at])).toBeLessThan(9);
+
+                clear();
+                sc.drawStride(4, null, true);
+                expect(read()[at]).toBeLessThan(full[at] / 2);
+
+                return Plotly.react(gd, [trace(1000, 1, { marker: { size: 9, color: 'blue' } })], layout);
+            })
+            .then(() => {
+                sc = scatter();
+                clear();
+                sc.draw(every(1000, 4));
+                const plain = read();
+                clear();
+                sc.drawStride(4);
+                expect(read()).toEqual(plain);
+            })
             .then(done, done.fail);
     });
 
