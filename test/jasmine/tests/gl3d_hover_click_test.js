@@ -1503,3 +1503,344 @@ describe('hover on traces with (x|y|z|u|v|w)hoverformat and valuehoverformat', f
         });
     });
 });
+
+function f32(n, seed) {
+    var a = new Float32Array(n);
+    var s = seed;
+    for(var i = 0; i < n; i++) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        a[i] = s / 4294967296;
+    }
+    return a;
+}
+
+function cloud(n, extra, seed) {
+    seed = seed || 0;
+    var t = {type: 'scatter3d', mode: 'markers', x: f32(n, 1 + seed), y: f32(n, 2 + seed), z: f32(n, 3 + seed),
+        marker: {size: 10, color: 'blue', line: {width: 0}}};
+    for(var k in extra) t[k] = extra[k];
+    return t;
+}
+
+var PICK_LAYOUT = {width: 600, height: 400, margin: {l: 0, r: 0, t: 0, b: 0}, showlegend: false,
+    scene: {camera: {eye: {x: 1.4, y: 1.2, z: 0.9}, projection: {type: 'orthographic'}}}};
+var EYE2 = {x: 0.9, y: 1.6, z: 0.8};
+
+describe('Test gl3d pick pass:', function() {
+    var gd;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function glplot() { return gd._fullLayout.scene._scene.glplot; }
+    function draws() { return glplot().pickStats.draws; }
+    function layout() { return JSON.parse(JSON.stringify(PICK_LAYOUT)); }
+    // the points of the hover events of pointer moves over the cloud
+    function hoverTrail() {
+        var out = [];
+        gd.on('plotly_hover', function(e) {
+            // every frame with a hovered point emits the event again: keep the changes
+            var p = e.points[0].curveNumber + ':' + e.points[0].pointNumber;
+            if(out[out.length - 1] !== p) out.push(p);
+        });
+        return out;
+    }
+    function moves(list) {
+        var p = Promise.resolve();
+        list.forEach(function(xy) {
+            p = p.then(function() { mouseEvent('mousemove', xy[0], xy[1]); }).then(delay(60));
+        });
+        return p;
+    }
+    var PATH = [[300, 200], [280, 190], [320, 215], [305, 230]];
+
+    it('@gl draws no pick pass in the frames of a camera change; the first pointer query draws one', function(done) {
+        var n0;
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(100))
+        .then(function() {
+            glplot().pickIdleDelay = 0;
+            mouseEvent('mousemove', 300, 200);
+            n0 = draws();
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(150))
+        .then(function() {
+            expect(draws()).toBe(n0, 'no pass in the frames after the camera change');
+            mouseEvent('mousemove', 310, 205);
+            expect(draws()).toBe(n0 + 1, 'the pointer query draws it');
+            mouseEvent('mousemove', 320, 210);
+            mouseEvent('mousemove', 290, 190);
+            expect(draws()).toBe(n0 + 1, 'later queries read the same buffer');
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl draws the pick pass once the scene has been at rest for pickIdleDelay', function(done) {
+        var n0;
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(900))
+        .then(function() {
+            expect(glplot().pickIdleDelay).toBe(120);
+            n0 = draws();
+            expect(n0).toBeGreaterThan(0);
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(900))
+        .then(function() {
+            expect(draws()).toBe(n0 + 1);
+            mouseEvent('mousemove', 310, 205);
+            expect(draws()).toBe(n0 + 1);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl draws no pick pass during a drag', function(done) {
+        var n0;
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(300))
+        .then(function() {
+            mouseEvent('mousemove', 300, 200);
+            n0 = draws();
+            mouseEvent('mousedown', 300, 200, {buttons: 1});
+        })
+        .then(delay(30))
+        .then(function() { mouseEvent('mousemove', 320, 205, {buttons: 1}); })
+        .then(delay(200))
+        .then(function() { mouseEvent('mousemove', 340, 210, {buttons: 1}); })
+        .then(delay(200))
+        .then(function() {
+            expect(draws()).toBe(n0, 'none while the button is held, also past the idle delay');
+            mouseEvent('mouseup', 340, 210);
+            expect(draws()).toBe(n0 + 1, 'the release queries the buffer');
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl gives the hover points of the eager pick pass after a camera change', function(done) {
+        var lazy, eager;
+        Plotly.newPlot(gd, [cloud(3000), cloud(3000, {marker: {size: 10, color: 'red', line: {width: 0}}}, 7)], layout())
+        .then(delay(700))
+        .then(function() {
+            glplot().pickIdleDelay = 0;
+            lazy = hoverTrail();
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(700))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            return Plotly.newPlot(gd, [cloud(3000), cloud(3000, {marker: {size: 10, color: 'red', line: {width: 0}}}, 7)], layout());
+        })
+        .then(delay(700))
+        .then(function() {
+            glplot().pickMode = 'eager';
+            eager = hoverTrail();
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(700))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            expect(lazy.length).toBeGreaterThan(1);
+            expect(lazy).toEqual(eager);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl draws no pick pass when every trace has hoverinfo skip', function(done) {
+        var trail;
+        Plotly.newPlot(gd, [cloud(3000, {hoverinfo: 'skip'}), cloud(3000, {hoverinfo: 'skip'}, 7)], layout())
+        .then(delay(900))
+        .then(function() {
+            trail = hoverTrail();
+            expect(draws()).toBe(0);
+            return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+        })
+        .then(delay(700))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            expect(draws()).toBe(0);
+            expect(trail.length).toBe(0);
+            // a pickable trace brings the pass back
+            return Plotly.restyle(gd, {hoverinfo: 'all'}, [1]);
+        })
+        .then(delay(300))
+        .then(function() { return moves(PATH); })
+        .then(function() {
+            expect(draws()).toBeGreaterThan(0);
+            expect(trail.length).toBeGreaterThan(0);
+            trail.forEach(function(p) { expect(p.charAt(0)).toBe('1'); });
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl a skip trace in a mixed scene is still drawn into the pick buffer and hides the points behind it', function(done) {
+        // a wall of skip points in front of a pickable wall, seen along x
+        function wall(xv, extra) {
+            var t = cloud(4000, extra);
+            for(var i = 0; i < 4000; i++) t.x[i] = xv;
+            t.marker.size = 14;
+            return t;
+        }
+        var L = layout();
+        L.scene.camera.eye = {x: 2, y: 0, z: 0};
+        var trail;
+        Plotly.newPlot(gd, [wall(0), wall(1, {hoverinfo: 'skip'})], L)
+        .then(delay(900))
+        .then(function() {
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(draws()).toBe(1);
+            expect(trail.length).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl hovermode false picks only when the button goes down: no hover events, plotly_click works', function(done) {
+        var ev = [];
+        var L = layout();
+        L.scene.hovermode = false;
+        Plotly.newPlot(gd, [cloud(3000)], L)
+        .then(delay(900))
+        .then(function() {
+            ['plotly_hover', 'plotly_unhover', 'plotly_click'].forEach(function(n) {
+                gd.on(n, function(e) { ev.push(n.slice(7) + (e && e.points ? ':' + e.points[0].pointNumber : '')); });
+            });
+            expect(glplot().pickOnPress).toBe(true);
+            expect(draws()).toBe(0, 'no pass ahead of a query');
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(draws()).toBe(0, 'pointer moves query nothing');
+            expect(ev).toEqual([]);
+            mouseEvent('mousedown', 300, 200, {buttons: 1});
+        })
+        .then(delay(100))
+        .then(function() {
+            expect(draws()).toBe(1);
+            expect(ev.length).toBeGreaterThan(0);
+            ev.forEach(function(e) { expect(e.slice(0, 6)).toBe('click:'); });
+            mouseEvent('mouseup', 300, 200);
+        })
+        .then(delay(100))
+        .then(function() {
+            ev.length = 0;
+            return Plotly.relayout(gd, 'scene.hovermode', 'closest');
+        })
+        .then(function() {
+            expect(glplot().pickOnPress).toBe(false);
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(ev.filter(function(e) { return e.slice(0, 6) === 'hover:'; }).length).toBeGreaterThan(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl a hover move draws no frame when the axis spikes are off, and gives the same events', function(done) {
+        function run(spikes) {
+            var L = layout();
+            ['xaxis', 'yaxis', 'zaxis'].forEach(function(a) { L.scene[a] = {showspikes: spikes}; });
+            var ev = [];
+            var frames = 0;
+            return Plotly.newPlot(gd, [cloud(3000)], L)
+            .then(delay(900))
+            .then(function() {
+                var o = glplot().objects[0];
+                var draw = o.draw;
+                o.draw = function() {
+                    frames++;
+                    return draw.apply(this, arguments);
+                };
+                gd.on('plotly_hover', function(e) { ev.push('hover:' + e.points[0].pointNumber); });
+                gd.on('plotly_unhover', function() { ev.push('unhover'); });
+                gd.on('plotly_click', function(e) { ev.push('click:' + e.points[0].pointNumber); });
+                return moves(PATH);
+            })
+            .then(function() { mouseEvent('mousedown', 305, 230, {buttons: 1}); })
+            .then(delay(60))
+            .then(function() { mouseEvent('mouseup', 305, 230); })
+            .then(delay(60))
+            .then(function() { return moves([[5, 5]]); })
+            .then(function() {
+                expect(document.querySelectorAll('g.hovertext').length).toBe(0);
+                return {ev: ev, frames: frames};
+            });
+        }
+        var off;
+        run(false)
+        .then(function(r) {
+            off = r;
+            expect(r.frames).toBe(0, 'no frame for the hover moves, the click and the unhover');
+            expect(r.ev.length).toBeGreaterThan(PATH.length);
+            expect(r.ev[r.ev.length - 1]).toBe('unhover');
+            return run(true);
+        })
+        .then(function(on) {
+            expect(on.frames).toBeGreaterThan(PATH.length - 1, 'with spikes every hover move draws a frame');
+            expect(off.ev).toEqual(on.ev);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl a trace with more points than a pick id can tell apart is drawn but never picked, and says so', function(done) {
+        var convert = require('../../../src/traces/scatter3d/convert');
+        var max = convert.maxPickPoints;
+        expect(max).toBe(16777215);
+        convert.maxPickPoints = 2000;
+        spyOn(Lib, 'warn');
+        var trail;
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(900))
+        .then(function() {
+            var o = glplot().objects[0];
+            expect(Lib.warn).toHaveBeenCalled();
+            expect(Lib.warn.calls.argsFor(0)[0]).toMatch(/3000 points/);
+            expect(o.pointCount).toBe(3000);
+            expect(o.noPick).toBe(true);
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(trail.length).toBe(0);
+            expect(draws()).toBe(0);
+            Lib.warn.calls.reset();
+            return Plotly.newPlot(gd, [cloud(2000)], layout());
+        })
+        .then(delay(900))
+        .then(function() {
+            expect(Lib.warn).not.toHaveBeenCalled();
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(trail.length).toBeGreaterThan(0);
+            // gl-scatter3d itself gives no hit for a cloud above 2^24 - 1 points
+            var o = glplot().objects[0];
+            var n = o.pointCount;
+            expect(o.pick({id: o.pickId, value: [0, 0, 7]})).not.toBe(null);
+            o.pointCount = 16777216;
+            expect(o.pick({id: o.pickId, value: [0, 0, 7]})).toBe(null);
+            o.pointCount = n;
+        })
+        .then(function() { convert.maxPickPoints = max; }, function(e) {
+            convert.maxPickPoints = max;
+            throw e;
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl a purge with a pending idle timer does not throw', function(done) {
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(50))
+        .then(function() { return Plotly.relayout(gd, 'scene.camera.eye', EYE2); })
+        .then(delay(30))
+        .then(function() { Plotly.purge(gd); })
+        .then(delay(300))
+        .then(done, done.fail);
+    });
+});

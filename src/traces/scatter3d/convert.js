@@ -246,6 +246,27 @@ function flatPositions(data, scaleFactor, x, y, z, len) {
 const rangeOf = (a) => ({ buffer: a.buffer, offset: a.byteOffset, length: a.length });
 const sameRange = (r, a) => r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
 
+/**
+ * Tell if hover and click can never select a point of the trace.
+ *
+ * The pick buffer holds 24 bits of the point index. The ids of a longer trace
+ * name other points, so such a trace gets no hover and no click. The function logs a warning for it.
+ *
+ * @param data - the full trace
+ * @param len - the number of points
+ * @returns true for `hoverinfo: 'skip'` and for a trace above `maxPickPoints`
+ */
+function neverPicked(data, len) {
+    if (data.hoverinfo === 'skip') return true;
+    const max = createLineWithMarkers.maxPickPoints;
+    if (len <= max) return false;
+    Lib.warn(
+        `scatter3d trace ${data.index} has ${len} points. Hover and click cannot tell more than ${max} apart, ` +
+            'so the trace gets neither. Split the trace, or set hoverinfo to *skip*.'
+    );
+    return true;
+}
+
 function convertPlotlyOptions(scene, data, self, sendPositions) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
@@ -269,7 +290,7 @@ function convertPlotlyOptions(scene, data, self, sendPositions) {
     // gl-scatter3d keeps the positions of the last update when the same data
     // comes again at the same scale: the same buffer ranges and `layout.datarevision`.
     const flat = isFlat(data, sceneLayout, x, y, z, len);
-    const skip = data.hoverinfo === 'skip';
+    const skip = neverPicked(data, len);
     const rev = scene.fullLayout.datarevision;
     const key = self?._flatKey;
     const kept =
@@ -366,6 +387,7 @@ function convertPlotlyOptions(scene, data, self, sendPositions) {
         position: points,
         positionsKept: kept,
         skip: flat && skip,
+        neverPicked: skip,
         mode: data.mode,
         text: text
     };
@@ -519,7 +541,7 @@ proto.update = function (data) {
         orthographic: true,
         markerRender: this.scene.fullSceneLayout.markerrender,
         positionsKept: options.positionsKept,
-        pick: !options.skip,
+        pick: !options.neverPicked,
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
@@ -655,5 +677,8 @@ function createLineWithMarkers(scene, data) {
     plot.update(data);
     return plot;
 }
+
+// The pick ids of one trace: 0 to 2^24 - 2. The last value means no point.
+createLineWithMarkers.maxPickPoints = 16777215;
 
 module.exports = createLineWithMarkers;
