@@ -20,7 +20,7 @@
     "gl-line3d": "^1.2.2",
     "gl-mesh3d": "^2.3.2",
     "gl-plot3d": "github:settylab/gl-plot3d#147b9928ba1863b4fdfe561bd295c1560c5b9fc0",
-    "gl-scatter3d": "github:settylab/gl-scatter3d#f27d7687ffcc347ae33a16342a8fb0a4d9ad767e",
+    "gl-scatter3d": "github:settylab/gl-scatter3d#213d696815416d3dc22acc35d0e7712ca737d6e3",
     "gl-shader": "4.3.1",
     "gl-spikes3d": "^1.0.11",
     "gl-streamtube3d": "^1.4.2",
