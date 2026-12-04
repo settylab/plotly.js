@@ -217,6 +217,24 @@ function flatPositions(data, sceneLayout, scaleFactor, x, y, z, len) {
     var sy = scaleFactor[1];
     var sz = scaleFactor[2];
     var out = new Float32Array(3 * len);
+    // AnnZarro: the scene's bounds scan has read these arrays (every point
+    // finite). Its bounds times the scale are the bounds below, the same
+    // doubles: the scale is positive, so the smallest product is the product
+    // of the smallest value. Only fill.
+    var tb = data._typedBounds;
+    if(tb && tb.x === x && tb.y === y && tb.z === z && x.length === len && sx > 0 && sy > 0 && sz > 0) {
+        for(var q = 0, o = 0; q < len; q++, o += 3) {
+            out[o] = x[q] * sx;
+            out[o + 1] = y[q] * sy;
+            out[o + 2] = z[q] * sz;
+        }
+        out.bounds = [
+            [tb.lo[0] * sx, tb.lo[1] * sy, tb.lo[2] * sz],
+            [tb.hi[0] * sx, tb.hi[1] * sy, tb.hi[2] * sz]
+        ];
+        out.finite = true;
+        return out;
+    }
     // the bounds of the finite points, from the same doubles as the per-point path
     var lo = [Infinity, Infinity, Infinity];
     var hi = [-Infinity, -Infinity, -Infinity];

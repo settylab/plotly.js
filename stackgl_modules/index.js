@@ -23338,7 +23338,9 @@ proto._updateDiscFlat = function(options, points, n, outline) {
   var lowerBound = [ Infinity, Infinity, Infinity]
   var upperBound = [-Infinity,-Infinity,-Infinity]
   var finite = true
-  for(var i = 0; i < n; ++i) {
+  // AnnZarro: the caller has scanned the points (every point finite, bounds given)
+  var scanned = points.finite === true && !!points.bounds
+  for(var i = 0; i < n && !scanned; ++i) {
     var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
     if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) { finite = false; continue }   // NaN or infinite
     if(x0 < lowerBound[0]) lowerBound[0] = x0

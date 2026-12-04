@@ -227,6 +227,95 @@ describe('scatter3d flat typed positions', function() {
     });
 });
 
+describe('scatter3d typed bounds, one scan', function() {
+    var gd;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function cloud(n, seed) {
+        return {type: 'scatter3d', mode: 'markers', x: f32(n, seed), y: f32(n, seed + 1), z: f32(n, seed + 2),
+            marker: {size: 4, color: 'blue', line: {width: 0}}};
+    }
+    function scene() { return gd._fullLayout.scene._scene; }
+    function obj(i) { return scene().traces[gd._fullData[i].uid].scatterPlot; }
+    // the bounds the per-point path gives: the finite points, scaled as doubles
+    function expected(t, len) {
+        var s = scene().dataScale;
+        var lo = [Infinity, Infinity, Infinity];
+        var hi = [-Infinity, -Infinity, -Infinity];
+        for(var i = 0; i < len; i++) {
+            var p = [t.x[i] * s[0], t.y[i] * s[1], t.z[i] * s[2]];
+            if(isFinite(p[0]) && isFinite(p[1]) && isFinite(p[2])) {
+                for(var d = 0; d < 3; d++) {
+                    if(p[d] < lo[d]) lo[d] = p[d];
+                    if(p[d] > hi[d]) hi[d] = p[d];
+                }
+            }
+        }
+        return [lo, hi];
+    }
+
+    it('gives the bounds of the per-point path for finite data, NaN data and arrays of unequal length', function(done) {
+        var a = cloud(500, 1);
+        var b = cloud(500, 11);
+        b.y[7] = NaN;
+        b.x[499] = 50;
+        b.z[499] = NaN;
+        var c = cloud(300, 21);
+        c.x = f32(400, 31);
+        Plotly.newPlot(gd, [a, b, c])
+        .then(function() {
+            expect(gd._fullData[0]._typedBounds).toBeTruthy();
+            expect(gd._fullData[1]._typedBounds).toBe(null, 'a trace with a NaN keeps its own scan');
+            expect(gd._fullData[2]._typedBounds).toBeUndefined('unequal lengths keep the scan per axis');
+            expect(obj(0).bounds).toEqual(expected(a, 500));
+            expect(obj(1).bounds).toEqual(expected(b, 500));
+            expect(obj(2).bounds).toEqual(expected(c, 300));
+            // the scene's scale counts every finite coordinate, as before: x = 50 of the point whose z is NaN
+            expect(scene().dataScale[0]).toBeCloseTo(1 / 50, 3);
+            expect(obj(0).vertexCount).toBe(500);
+            expect(obj(1).vertexCount).toBe(498);
+        })
+        .then(done, done.fail);
+    });
+
+    it('keeps the scan while the same buffer ranges and datarevision come again', function(done) {
+        var a = cloud(500, 1);
+        var first;
+        function scan() { return scene()._typedBounds[gd._fullData[0].uid]; }
+        Plotly.newPlot(gd, [a], {datarevision: 1})
+        .then(function() {
+            first = scan();
+            return Plotly.restyle(gd, 'marker.color', 'red');
+        })
+        .then(function() {
+            expect(scan()).toBe(first);
+            // new view objects of the same range are the same data
+            return Plotly.restyle(gd, {x: [a.x.subarray(0)], y: [a.y.subarray(0)], z: [a.z.subarray(0)]});
+        })
+        .then(function() {
+            expect(scan()).toBe(first);
+            a.x[3] = 9;
+            return Plotly.relayout(gd, 'datarevision', 2);
+        })
+        .then(function() {
+            expect(scan()).not.toBe(first);
+            expect(scan().hi[0]).toBe(9);
+            first = scan();
+            return Plotly.restyle(gd, {x: [f32(500, 77)]});
+        })
+        .then(function() {
+            expect(scan()).not.toBe(first);
+            expect(scan().hi[0]).toBeLessThan(1);
+        })
+        .then(done, done.fail);
+    });
+});
+
 describe('scatter3d disc outline', function() {
     var gd;
 
