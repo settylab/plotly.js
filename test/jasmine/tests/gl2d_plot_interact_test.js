@@ -230,6 +230,18 @@ describe('Test gl plot side effects', function() {
         })
         .then(function() {
             return new Promise(function(resolve, reject) {
+                gd.once('plotly_webglcontextlost', reject);
+                setTimeout(resolve, 10);
+                _trigger('focus');
+            });
+        })
+        .then(function(eventData) {
+            // The focus canvas gets its WebGL context and its listener with the first selection
+            expect(eventData).toBeUndefined();
+            return Plotly.relayout(gd, 'dragmode', 'select');
+        })
+        .then(function() {
+            return new Promise(function(resolve, reject) {
                 gd.once('plotly_webglcontextlost', resolve);
                 setTimeout(reject, 10);
                 _trigger('focus');
@@ -330,15 +342,50 @@ describe('Test gl plot side effects', function() {
         .then(done, done.fail);
     });
 
-    it('@gl should create two WebGL contexts per graph', function(done) {
+    it('@gl should create one WebGL context per graph, and a second one when a selection is drawn', function(done) {
         var fig = Lib.extendDeep({}, require('../../image/mocks/gl2d_stacked_subplots.json'));
 
-        Plotly.newPlot(gd, fig).then(function() {
+        function countContexts() {
             var cnt = 0;
             d3Select(gd).selectAll('canvas').each(function(d) {
                 if(d.regl) cnt++;
             });
-            expect(cnt).toBe(2);
+            return cnt;
+        }
+
+        Plotly.newPlot(gd, fig).then(function() {
+            expect(countContexts()).toBe(1);
+            expect(gd._fullLayout._glcanvas.data()[0].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeUndefined();
+            return Plotly.relayout(gd, 'dragmode', 'pan');
+        })
+        .then(function() {
+            expect(countContexts()).toBe(1);
+            return Plotly.relayout(gd, 'dragmode', 'lasso');
+        })
+        .then(function() {
+            // The focus layer shows the selected points
+            expect(countContexts()).toBe(2);
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeDefined();
+            return Plotly.relayout(gd, 'dragmode', 'zoom');
+        })
+        .then(function() {
+            expect(countContexts()).toBe(2);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl should create the focus layer context for traces with selectedpoints', function(done) {
+        Plotly.newPlot(gd, [{
+            type: 'scattergl',
+            mode: 'markers',
+            y: [1, 2, 1],
+            selectedpoints: [1]
+        }])
+        .then(function() {
+            expect(gd._fullLayout._glcanvas.data()[0].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[2].regl).toBeUndefined();
         })
         .then(done, done.fail);
     });
@@ -350,7 +397,7 @@ describe('Test gl plot side effects', function() {
         }, {
             type: 'scattergl',
             y: [2, 1, 2]
-        }])
+        }], {dragmode: 'select'})
         .then(function() {
             expect(gd._fullLayout._glcanvas).toBeDefined();
             expect(gd._fullLayout._glcanvas.size()).toBe(3);
