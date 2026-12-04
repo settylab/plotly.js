@@ -13742,8 +13742,34 @@ export interface Scene {
      * @default 'closest'
      */
     hovermode?: 'closest' | false;
+    lod?: {
+        /**
+         * Sets the largest number of markers in a preview. The stride k is the smallest power of two, from 2 to `maxstride`, that brings the markers within this number.
+         * @default 2500000
+         * Minimum: 1
+         */
+        budget?: number;
+        /**
+         * Sets the largest stride of a preview.
+         * @default 64
+         * Minimum: 2
+         */
+        maxstride?: number;
+        /**
+         * Sets the number of `scatter3d` disc markers from which a camera move shows a preview. A preview draws every k-th marker of every trace and no pick pass. The scene draws every marker again `settle` milliseconds after the last camera move. 0 turns the preview off. The graph emits `plotly_lod` when the state changes.
+         * @default 0
+         * Minimum: 0
+         */
+        minpoints?: number;
+        /**
+         * Sets the time in milliseconds between the last camera move and the full picture.
+         * @default 150
+         * Minimum: 0
+         */
+        settle?: number;
+    };
     /**
-     * Sets how circle markers of *scatter3d* traces are drawn. The symbols *circle* and *circle-open* have two forms. *glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default. *disc* draws each marker as one round point sprite. It needs far less memory and draws faster. The edge of a disc differs from the edge of a glyph by about one pixel. A marker with another symbol, a projection on the axes, or a size above the point size limit of the GPU is drawn as a glyph. *auto* is currently the same as *disc*.
+     * Sets how circle markers of *scatter3d* traces are drawn. The symbols *circle* and *circle-open* have two forms. *glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default. *disc* draws each marker as one round point sprite. It needs far less memory and draws faster. The edge of a disc differs from the edge of a glyph by about one pixel. *auto* draws discs where it can. It draws glyphs for other symbols, for projections on the axes, and for markers that exceed the point size limit of the GPU.
      * @default 'glyph'
      */
     markerrender?: 'glyph' | 'disc' | 'auto';
@@ -16338,6 +16364,43 @@ export interface Layout {
     iciclecolorway?: Color[];
     images?: LayoutImage[];
     legend?: Legend;
+    lod?: {
+        /**
+         * Sets the largest number of points in a preview. The stride k is the smallest power of two, from 2 to `maxstride`, that brings the visible points within this number.
+         * @default 2500000
+         * Minimum: 1
+         */
+        budget?: number;
+        /**
+         * Determines the picture during an edit of a fully drawn plot that keeps the axis ranges, the plot area and the size. *hold* keeps the previous full picture until the new full picture is ready. *preview* shows a preview first, as a pan does. Use *preview* for edits in quick succession, for example from a slider.
+         * @default 'hold'
+         */
+        edits?: 'hold' | 'preview';
+        /**
+         * Sets the largest stride of a preview.
+         * @default 64
+         * Minimum: 2
+         */
+        maxstride?: number;
+        /**
+         * Sets the number of visible scattergl points from which a draw shows a preview first. A preview draws every k-th point of every trace. The full picture follows when no draw request came for `settle` milliseconds. 0 turns the preview off. Applies to a graph where the scattergl markers of one subplot are the only WebGL traces. The graph emits `plotly_lod` when the state changes.
+         * @default 0
+         * Minimum: 0
+         */
+        minpoints?: number;
+        /**
+         * Sets the time in milliseconds between the last draw request and the full picture.
+         * @default 150
+         * Minimum: 0
+         */
+        settle?: number;
+        /**
+         * Sets the number of points in one part of the full picture. The plot draws the next part when the GPU finished the part before. Thus a draw request between two parts does not wait for the full picture. 0 draws the full picture in one part.
+         * @default 5000000
+         * Minimum: 0
+         */
+        slice?: number;
+    };
     map?: MapLayout;
     margin?: {
         /**
