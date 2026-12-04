@@ -242,13 +242,14 @@ describe('gl3d pick pass on demand', function() {
                 gd.on(n, function(e) { ev.push(n.slice(7) + (e && e.points ? ':' + e.points[0].pointNumber : '')); });
             });
             expect(glplot().pickOnPress).toBe(true);
-            expect(draws()).toBe(0, 'no pass ahead of a query');
+            expect(draws()).toBe(1, 'one pass ahead of a press, once the scene is at rest');
             return moves(PATH);
         })
         .then(function() {
-            expect(draws()).toBe(0, 'pointer moves query nothing');
+            expect(draws()).toBe(1, 'pointer moves query nothing');
             expect(ev).toEqual([]);
             mouseEvent('mousedown', 300, 200, {buttons: 1});
+            expect(draws()).toBe(1, 'the press reads the pass that was drawn ahead');
         })
         .then(delay(100))
         .then(function() {
@@ -268,6 +269,103 @@ describe('gl3d pick pass on demand', function() {
         })
         .then(function() {
             expect(ev.filter(function(e) { return e.slice(0, 6) === 'hover:'; }).length).toBeGreaterThan(0);
+        })
+        .then(done, done.fail);
+    });
+
+    [false, 'closest'].forEach(function(hovermode) {
+        it('draws the pick pass ahead of the first click after a camera change, hovermode ' + hovermode, function(done) {
+            var clicks = [];
+            var L = layout();
+            var EYE1 = L.scene.camera.eye;
+            var n0, first;
+            var reads = 0;
+            L.scene.hovermode = hovermode;
+            // the pick passes drawn inside the handler of a press; the frame after the press emits plotly_click
+            function press() {
+                var n = draws();
+                mouseEvent('mousedown', 300, 200, {buttons: 1});
+                return draws() - n;
+            }
+            function release() { mouseEvent('mouseup', 300, 200); }
+            // the press is at a place that holds a point with the first camera; each round leaves that camera and returns
+            Plotly.newPlot(gd, [cloud(3000), cloud(3000, {marker: {size: 10, color: 'red', line: {width: 0}}}, 7)], L)
+            .then(delay(900))
+            .then(function() {
+                gd.on('plotly_click', function(e) { clicks.push(e.points[0].curveNumber + ':' + e.points[0].pointNumber); });
+                // today's path: no pass ahead, the press draws the pass in its handler
+                glplot().pickIdleDelay = 0;
+                return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+            })
+            .then(delay(900))
+            .then(function() { return Plotly.relayout(gd, 'scene.camera.eye', EYE1); })
+            .then(delay(900))
+            .then(function() {
+                expect(press()).toBe(1, 'without a pass ahead, the press draws it');
+            })
+            .then(delay(100))
+            .then(release)
+            .then(function() {
+                expect(clicks.length).toBe(1);
+                first = clicks[0];
+                expect(first).toBeDefined();
+                glplot().pickIdleDelay = 120;
+                return Plotly.relayout(gd, 'scene.camera.eye', EYE2);
+            })
+            .then(delay(900))
+            .then(function() {
+                n0 = draws();
+                var gl = glplot().gl;
+                var readPixels = gl.readPixels;
+                gl.readPixels = function() {
+                    reads++;
+                    return readPixels.apply(gl, arguments);
+                };
+                return Plotly.relayout(gd, 'scene.camera.eye', EYE1);
+            })
+            .then(delay(900))
+            .then(function() {
+                expect(draws()).toBe(n0 + 1, 'one pass after the scene came to rest');
+                expect(reads).toBe(0, 'the pass ahead is not read back: a read-back waits for the GPU');
+                expect(press()).toBe(0, 'the press draws no pick pass');
+                expect(reads).toBeGreaterThan(0, 'the press reads the buffer');
+            })
+            .then(delay(100))
+            .then(release)
+            .then(function() {
+                expect(draws()).toBe(n0 + 1);
+                expect(clicks.length).toBe(2);
+                expect(clicks[1]).toBe(first, 'the same point as without the pass ahead');
+            })
+            .then(done, done.fail);
+        });
+    });
+
+    it('draws no pick pass ahead while a button is held, and one after the release without hover', function(done) {
+        var L = layout();
+        var n0;
+        L.scene.hovermode = false;
+        Plotly.newPlot(gd, [cloud(3000)], L)
+        .then(delay(900))
+        .then(function() {
+            n0 = draws();
+            mouseEvent('mousemove', 300, 200);
+            mouseEvent('mousedown', 300, 200, {buttons: 1});
+            n0 = draws();
+        })
+        .then(delay(30))
+        .then(function() { mouseEvent('mousemove', 320, 205, {buttons: 1}); })
+        .then(delay(300))
+        .then(function() { mouseEvent('mousemove', 340, 210, {buttons: 1}); })
+        .then(delay(300))
+        .then(function() {
+            expect(draws()).toBe(n0, 'none while the button is held, also past the idle delay');
+            mouseEvent('mouseup', 340, 210);
+            expect(draws()).toBe(n0, 'the release queries nothing');
+        })
+        .then(delay(900))
+        .then(function() {
+            expect(draws()).toBe(n0 + 1, 'one pass at rest after the rotation');
         })
         .then(done, done.fail);
     });
