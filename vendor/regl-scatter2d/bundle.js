@@ -371,6 +371,137 @@ Scatter.prototype.drawItem = function (id, els) {
   }
 };
 
+// AnnZarro: level of detail at draw time (ANNZARRO_CHANGES.md). Three calls for a caller that draws a
+// preview of every k-th point first and the full picture later, in parts.
+// `skip` (optional): a sparse array, true for a group to leave out.
+
+// lodCount: the points the groups hold, or -1 when they cannot be drawn by drawStride and drawRange (a group
+// with a cluster tree, or no 32-bit element indices). `counts` (optional, sparse) gives a group's count in
+// place of its own (its visible points).
+Scatter.prototype.lodCount = function (skip, counts) {
+  var groups = this.groups, n = 0;
+  if (!this.regl.hasExtension('oes_element_index_uint')) return -1;
+  for (var i = 0; i < groups.length; i++) {
+    var g = groups[i];
+    if (!g || skip && skip[i] || !(g.count && g.opacity)) continue;
+    if (g.tree) return -1;
+    n += counts && counts[i] >= 0 ? counts[i] : g.count;
+  }
+  return n;
+};
+
+// the markers of `items` ({group, over}: a group and the draw props that replace its own), in their order,
+// as drawItem draws them; the circles of consecutive groups go out as one batch
+Scatter.prototype._lodDraw = function (items) {
+  var circles = [], batch, k, i, it, g;
+  this.regl._refresh();
+  for (k = 0; k < items.length; k++) {
+    it = items[k];
+    g = it.group;
+    if (g.activation[0]) {
+      circles.push(extend({}, g, it.over, {
+        markerTexture: this.markerTextures[0],
+        activation: g.activation[0]
+      }));
+    }
+    batch = [];
+    for (i = 1; i < g.activation.length; i++) {
+      if (!g.activation[i] || g.activation[i] !== true && !g.activation[i].data.length) continue;
+      batch.push(extend({}, g, it.over, {
+        markerTexture: this.markerTextures[i],
+        activation: g.activation[i]
+      }));
+    }
+    if (batch.length) {
+      if (circles.length) {
+        this.drawCircle(circles);
+        circles = [];
+      }
+      this.drawMarker(batch);
+    }
+  }
+  if (circles.length) this.drawCircle(circles);
+};
+
+// drawStride: every k-th point (index 0, k, 2k, ...) of every group, through one static index buffer that
+// all groups share (as long as the longest draw needs, kept until k or that length changes). A group in
+// pieces (its {x, y} positions lie in several GPU segments) is drawn piece by piece: a piece starts at its
+// first point whose index in the group is a multiple of k, by moving where its attributes are read from.
+Scatter.prototype.drawStride = function (k, skip) {
+  var groups = this.groups, maxCount = 0, items = [], i, j, g, p, first, count;
+  for (i = 0; i < groups.length; i++) {
+    g = groups[i];
+    if (!g || skip && skip[i] || !(g.count && g.opacity)) continue;
+    if (!g.pieces) {
+      count = Math.ceil(g.count / k);
+      if (count > maxCount) maxCount = count;
+      items.push({ group: g, over: { count: count, offset: 0 } });
+      continue;
+    }
+    for (j = 0; j < g.pieces.length; j++) {
+      p = g.pieces[j];
+      first = Math.ceil(p.at / k) * k - p.at;
+      if (first >= p.count) continue;
+      count = Math.ceil((p.count - first) / k);
+      if (count > maxCount) maxCount = count;
+      items.push({ group: g, over: {
+        count: count,
+        offset: 0,
+        at: p.at + first,
+        xAttr: { buffer: p.xAttr.buffer, offset: p.xAttr.offset + 4 * first, stride: 4 },
+        yAttr: { buffer: p.yAttr.buffer, offset: p.yAttr.offset + 4 * first, stride: 4 }
+      } });
+    }
+  }
+  if (!items.length) return this;
+  if (!this.lodElements || this.lodStride !== k || this.lodLength < maxCount) {
+    var a = new Uint32Array(maxCount);
+    for (i = 0; i < maxCount; i++) a[i] = i * k;
+    if (this.lodElements) this.lodElements.destroy();
+    this.lodElements = this.regl.elements({ data: a, type: 'uint32', primitive: 'points', usage: 'static' });
+    this.lodStride = k;
+    this.lodLength = maxCount;
+  }
+  for (i = 0; i < items.length; i++) items[i].over.elements = this.lodElements;
+  this._lodDraw(items);
+  return this;
+};
+
+// drawRange: the next `budget` points of the full draw, in the full draw's order. `at` = {g, off} (group
+// index and point offset, {g: 0, off: 0} to start) is moved on. Returns true when every group is drawn.
+Scatter.prototype.drawRange = function (at, budget, skip) {
+  var groups = this.groups, items = [], g, c, j, p, from, to;
+  while (budget > 0 && at.g < groups.length) {
+    g = groups[at.g];
+    if (!g || skip && skip[at.g] || !(g.count && g.opacity)) {
+      at.g++;
+      at.off = 0;
+      continue;
+    }
+    c = Math.min(budget, g.count - at.off);
+    if (!g.pieces) items.push({ group: g, over: { offset: at.off, count: c } });
+    else {
+      // the points at.off to at.off + c of a group in pieces: the part of each piece that holds them
+      for (j = 0; j < g.pieces.length; j++) {
+        p = g.pieces[j];
+        from = Math.max(at.off, p.at);
+        to = Math.min(at.off + c, p.at + p.count);
+        if (to > from) {
+          items.push({ group: g, over: { offset: from - p.at, count: to - from, at: p.at, xAttr: p.xAttr, yAttr: p.yAttr } });
+        }
+      }
+    }
+    budget -= c;
+    at.off += c;
+    if (at.off >= g.count) {
+      at.g++;
+      at.off = 0;
+    }
+  }
+  if (items.length) this._lodDraw(items);
+  return at.g >= groups.length;
+};
+
 // get options for the marker ids
 Scatter.prototype.getMarkerDrawOptions = function (markerId, group, elements) {
   var range = group.range,
@@ -1161,6 +1292,10 @@ Scatter.prototype.destroy = function () {
     destroyGroup(group);
   });
   this.groups.length = 0;
+  if (this.lodElements) {
+    this.lodElements.destroy();
+    this.lodElements = null;
+  }
   this.xyPool.forEach(function (segs) {
     segs.forEach(function (seg) {
       seg.buffer.destroy();
@@ -1184,6 +1319,9 @@ var reglScatter2d = function reglScatter2d(regl, options) {
     render: render,
     update: scatter$1.update.bind(scatter$1),
     draw: scatter$1.draw.bind(scatter$1),
+    lodCount: scatter$1.lodCount.bind(scatter$1),
+    drawStride: scatter$1.drawStride.bind(scatter$1),
+    drawRange: scatter$1.drawRange.bind(scatter$1),
     destroy: scatter$1.destroy.bind(scatter$1),
     regl: scatter$1.regl,
     gl: scatter$1.gl,
