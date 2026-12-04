@@ -99,6 +99,8 @@ proto.prepareOptions = function() {
         axes: scene.axesOptions,
         spikes: scene.spikeOptions,
         pickRadius: 10,
+        // Nothing queries a static scene, so no pick pass runs before a query
+        pickIdleDelay: scene.staticMode ? 0 : 120,
         snapToData: true,
         autoScale: true,
         autoBounds: false,
@@ -456,13 +458,14 @@ proto.render = function() {
             pointData.bbox = bbox[0];
         }
 
+        const hoverOn = !!scene.fullSceneLayout.hovermode;
         if(selection.distance < 5 && (selection.buttons || tabletmode)) {
             gd.emit('plotly_click', eventData);
-        } else {
+        } else if(hoverOn) {
             gd.emit('plotly_hover', eventData);
         }
 
-        this.oldEventData = eventData;
+        this.oldEventData = hoverOn ? eventData : undefined;
     } else {
         Fx.loneUnhover(svgContainer);
         if(this.oldEventData) gd.emit('plotly_unhover', this.oldEventData);
@@ -1054,6 +1057,9 @@ proto.updateFx = function(dragmode, hovermode) {
 
     // to put dragmode and hovermode on the same grounds from relayout
     scene.fullSceneLayout.hovermode = hovermode;
+
+    // Without hover, only a button press queries the pick buffer, for plotly_click
+    if (scene.glplot) scene.glplot.pickOnPress = !hovermode;
 };
 
 function flipPixels(pixels, w, h) {

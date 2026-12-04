@@ -186,6 +186,27 @@ function formatParam(paramIn, len, calculate, dflt, extraFn) {
     return paramOut;
 }
 
+/**
+ * Tell if hover and click can never select a point of the trace.
+ *
+ * The pick buffer holds 24 bits of the point index. The ids of a longer trace
+ * name other points, so such a trace gets no hover and no click. The function logs a warning for it.
+ *
+ * @param data - the full trace
+ * @param len - the number of points
+ * @returns true for `hoverinfo: 'skip'` and for a trace above `maxPickPoints`
+ */
+function neverPicked(data, len) {
+    if (data.hoverinfo === 'skip') return true;
+    const max = createLineWithMarkers.maxPickPoints;
+    if (len <= max) return false;
+    Lib.warn(
+        `scatter3d trace ${data.index} has ${len} points. Hover and click cannot tell more than ${max} apart, ` +
+            'so the trace gets neither. Split the trace, or set hoverinfo to *skip*.'
+    );
+    return true;
+}
+
 function convertPlotlyOptions(scene, data) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
@@ -421,6 +442,7 @@ proto.update = function (data) {
         glyph: options.scatterMarker,
         opacity: scatterOpacity,
         orthographic: true,
+        pick: !neverPicked(data, (data.x || []).length),
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
@@ -546,5 +568,8 @@ function createLineWithMarkers(scene, data) {
     plot.update(data);
     return plot;
 }
+
+// The pick ids of one trace: 0 to 2^24 - 2. The last value means no point.
+createLineWithMarkers.maxPickPoints = 16777215;
 
 module.exports = createLineWithMarkers;
