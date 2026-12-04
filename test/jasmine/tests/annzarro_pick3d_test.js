@@ -318,6 +318,55 @@ describe('gl3d pick pass on demand', function() {
         .then(done, done.fail);
     });
 
+    it('a trace with more points than a pick id can tell apart is drawn but never picked, and says so', function(done) {
+        var convert = require('../../../src/traces/scatter3d/convert');
+        var Lib = require('../../../src/lib');
+        var max = convert.maxPickPoints;
+        expect(max).toBe(16777215);
+        convert.maxPickPoints = 2000;
+        spyOn(Lib, 'warn');
+        var trail;
+        Plotly.newPlot(gd, [cloud(3000)], layout())
+        .then(delay(900))
+        .then(function() {
+            var o = glplot().objects[0];
+            expect(Lib.warn).toHaveBeenCalled();
+            expect(Lib.warn.calls.argsFor(0)[0]).toMatch(/3000 points/);
+            expect(o.vertexCount).toBe(3000);
+            expect(o.noPick).toBe(true);
+            expect(o.discConst.noPick).toBe(true);
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(trail.length).toBe(0);
+            expect(draws()).toBe(0);
+            Lib.warn.calls.reset();
+            return Plotly.newPlot(gd, [cloud(2000)], layout());
+        })
+        .then(delay(900))
+        .then(function() {
+            expect(Lib.warn).not.toHaveBeenCalled();
+            trail = hoverTrail();
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(trail.length).toBeGreaterThan(0);
+            // gl-scatter3d itself gives no hit for a cloud above 2^24 - 1 points
+            var o = glplot().objects[0];
+            var n = o.pointCount;
+            expect(o.pick({id: o.pickId, value: [0, 0, 7]})).not.toBe(null);
+            o.pointCount = 16777216;
+            expect(o.pick({id: o.pickId, value: [0, 0, 7]})).toBe(null);
+            o.pointCount = n;
+        })
+        .then(function() { convert.maxPickPoints = max; }, function(e) {
+            convert.maxPickPoints = max;
+            throw e;
+        })
+        .then(done, done.fail);
+    });
+
     it('a purge with a pending idle timer does not throw', function(done) {
         Plotly.newPlot(gd, [cloud(3000)], layout())
         .then(delay(50))

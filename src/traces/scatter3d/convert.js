@@ -274,6 +274,19 @@ function sameRange(r, a) {
     return r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
 }
 
+// AnnZarro: a trace is never picked with hoverinfo 'skip', and when it has
+// more points than a pick id can tell apart: gl3d writes the point index into
+// 24 bits of the pick buffer, so the ids of a longer trace would name other
+// points. Such a trace is drawn but cannot be hovered or clicked, and says so.
+function neverPicked(data, len) {
+    if(data.hoverinfo === 'skip') return true;
+    if(len <= createLineWithMarkers.maxPickPoints) return false;
+    Lib.warn('scatter3d trace ' + data.index + ' has ' + len + ' points; more than ' +
+        createLineWithMarkers.maxPickPoints + ' cannot be told apart by hover or click, so it gets neither. ' +
+        'Split the trace, or set hoverinfo to *skip*.');
+    return true;
+}
+
 function convertPlotlyOptions(scene, data, self, sendPositions) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
@@ -303,7 +316,7 @@ function convertPlotlyOptions(scene, data, self, sendPositions) {
     // buffers (`positionsKept`) and takes only the new colour, size and
     // opacity. It asks for the positions (`positionsMissing`) if it cannot.
     var rev = scene.fullLayout.datarevision;
-    var skip = data.hoverinfo === 'skip';
+    var skip = neverPicked(data, len);
     var k = self && self._flatKey;
     var kept = !sendPositions && !!k && k.n === len && k.rev === rev && k.skip === skip &&
         k.s[0] === scaleFactor[0] && k.s[1] === scaleFactor[1] && k.s[2] === scaleFactor[2] &&
@@ -381,6 +394,7 @@ function convertPlotlyOptions(scene, data, self, sendPositions) {
     params = {
         position: points,
         positionsKept: kept,
+        skip: skip,
         mode: data.mode,
         text: text
     };
@@ -492,7 +506,7 @@ proto.update = function(data) {
 
     // Save data points (AnnZarro: not the flat positions of a trace that is never picked)
     if(!options.positionsKept) {
-        this.dataPoints = (Lib.isTypedArray(options.position) && data.hoverinfo === 'skip') ? [] : options.position;
+        this.dataPoints = (Lib.isTypedArray(options.position) && options.skip) ? [] : options.position;
     }
 
     lineOptions = {
@@ -534,7 +548,7 @@ proto.update = function(data) {
         orthographic: true,
         markerRender: this.scene.fullSceneLayout.markerrender,
         // AnnZarro: a trace that is never picked (hoverinfo 'skip') needs no pick ids
-        pick: data.hoverinfo !== 'skip',
+        pick: !options.skip,
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
@@ -548,7 +562,7 @@ proto.update = function(data) {
             if(this.scatterPlot.positionsMissing) {
                 // gl-scatter3d could not keep its buffers (another marker path): convert the positions after all
                 options = convertPlotlyOptions(this.scene, data, this, true);
-                this.dataPoints = (Lib.isTypedArray(options.position) && data.hoverinfo === 'skip') ? [] : options.position;
+                this.dataPoints = (Lib.isTypedArray(options.position) && options.skip) ? [] : options.position;
                 scatterOptions.position = options.position;
                 scatterOptions.positionsKept = false;
                 this.scatterPlot.update(scatterOptions);
@@ -674,5 +688,8 @@ function createLineWithMarkers(scene, data) {
     plot.update(data);
     return plot;
 }
+
+// the points one trace can have and still be picked (ids 0 to 2^24 - 2; the last id means none)
+createLineWithMarkers.maxPickPoints = 16777215;
 
 module.exports = createLineWithMarkers;

@@ -23781,6 +23781,11 @@ proto.pick = function(selected) {
   if(selected.id !== this.pickId) {
     return null
   }
+  // AnnZarro: the buffer holds 24 bits of the point index (the last value means none): the ids of a longer cloud
+  // would name other points, so it gives no hit
+  if(this.pointCount > 16777215) {
+    return null
+  }
   var x = selected.value[2] + (selected.value[1]<<8) + (selected.value[0]<<16)
   if(x >= this.pointCount || x < 0) {
     return null
