@@ -51,6 +51,12 @@ function handleGl3dDefaults(sceneLayoutIn, sceneLayoutOut, coerce, opts) {
      */
 
     var bgcolor = coerce('bgcolor');
+    // A scene without `lod` gets no `lod` container.
+    if(Lib.isPlainObject(sceneLayoutIn.lod) && coerce('lod.minpoints')) {
+        coerce('lod.budget');
+        coerce('lod.maxstride');
+        coerce('lod.settle');
+    }
     var bgColorCombined = Color.combine(bgcolor, opts.paper_bgcolor);
 
     var cameraKeys = ['up', 'center', 'eye'];

@@ -18881,6 +18881,16 @@ function createScene(options) {
     mouseListener: null,
     _stopped: false,
 
+    // Level of detail while the camera moves. lod = {minpoints, budget, maxstride, settle} (or null):
+    // with at least minpoints thinnable points in the scene (objects with lodPoints()), a frame in which
+    // the view changed draws every k-th point of every such object (k: the smallest power of two, at
+    // least 2 and at most maxstride, that brings them within budget) and no pick pass, and the first
+    // frame settle ms after the view last changed draws them all.
+    // lodState = {state: 'off', 'preview' or 'full', stride, shown, total}; onlod(state and reason) on a change.
+    lod:           options.lod || null,
+    lodState:      {state: 'off', stride: 0, shown: 0, total: 0},
+    onlod:         options.onlod || null,
+
     getAspectratio: function() {
       return {
         x: this.aspect[0],
@@ -19101,7 +19111,8 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        for(var i=0; i<numPick; ++i) {
+        //nothing is picked in a preview: the pick buffers are those of the last full frame
+        for(var i=0; i<numPick && !lodOn; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -19208,6 +19219,72 @@ function createScene(options) {
 
   var prevBounds = [nBounds[0].slice(), nBounds[1].slice()]
 
+  // Level of detail while the camera moves (scene.lod)
+  var lodMoved = 0      // when the camera last moved in a preview, ms
+  var lodOn = false     // the frames are previews
+  var lodView = new Float64Array(16)   // the view matrix of the last frame
+  var lodForce = false  // lodSettle: this frame draws every disc
+
+  function lodFrame(cameraMoved) {
+    var o = scene.lod
+    var n = 0
+    var k = 0
+    var i
+    // the camera can report a move after it has reached its place: only a view that changed is a move here.
+    // (After a plot the camera glides to its place for about 0.4 s: those frames are previews too.)
+    var view = scene.camera.matrix
+    var moved = false
+    for(i=0; i<16; ++i) {
+      if(lodView[i] !== view[i]) {
+        moved = true
+        lodView[i] = view[i]
+      }
+    }
+    cameraMoved = cameraMoved && moved
+    if(o && o.minpoints > 0) {
+      for(i=0; i<objects.length; ++i) {
+        if(objects[i].lodPoints) n += objects[i].lodPoints()
+      }
+      if(n >= o.minpoints) {
+        k = 2
+        while(k < o.maxstride && n / k > o.budget) k *= 2
+      }
+    }
+    var now = Date.now()
+    if(k && cameraMoved) lodMoved = now
+    var preview = k > 0 && !lodForce && lodMoved > 0 && now - lodMoved < o.settle
+    lodForce = false
+    if(!preview) lodMoved = 0
+    var toggled = preview !== lodOn
+    lodOn = preview
+    // the frame that draws every disc again
+    if(toggled && !preview) dirty = true
+    if(preview || toggled) {
+      for(i=0; i<objects.length; ++i) {
+        if(objects[i].lodPoints) objects[i].lodStride = preview ? k : 0
+      }
+    }
+    var st = scene.lodState
+    var state = preview ? 'preview' : k ? 'full' : 'off'
+    if(st.state !== state || st.stride !== k || st.total !== n) {
+      st.state = state
+      st.stride = k
+      st.total = n
+      st.shown = preview ? Math.round(n / k) : n
+      if(scene.onlod) {
+        scene.onlod({state: state, stride: k, shown: st.shown, total: n, reason: preview ? 'camera' : 'settle'})
+      }
+    }
+  }
+
+  // every disc now, without waiting for the camera to rest
+  scene.lodSettle = function() {
+    if(lodOn) {
+      lodForce = true
+      scene.redraw()
+    }
+  }
+
   function redraw() {
     if(checkContextLoss()) {
       return
@@ -19220,6 +19297,7 @@ function createScene(options) {
     cameraParams.view = scene.camera.matrix
     dirty     = dirty || cameraMoved
     pickDirty = pickDirty || cameraMoved
+    lodFrame(cameraMoved)
 
       //Set pixel ratio
     axes.pixelRatio   = scene.pixelRatio
@@ -19340,7 +19418,8 @@ function createScene(options) {
     }
 
     //If state changed, then redraw pick buffers
-    if(pickDirty) {
+    //(not in a preview frame: the pick pass follows the frame that draws every point)
+    if(pickDirty && !lodOn) {
       pickDirty = false
       renderPick()
     }
@@ -19882,6 +19961,7 @@ function PointCloud(
   this.discHardEdge    = false
   this.discSet         = null
   this.discCur         = null
+  this.lodStride       = 0   // > 1 draws every lodStride-th disc (a preview; never the pick pass)
   this.discOutline     = false
   this.lineColorBuffer = null
   this.sizeBuffer      = null
@@ -20289,7 +20369,9 @@ proto._discSetup = function(kind, outline) {
     this.discSet[key] = {
       shader: createDiscShader(gl, outline, false),
       pickShader: createDiscShader(gl, outline, true),
-      vao: createVAO(gl, attrs)
+      vao: createVAO(gl, attrs),
+      attrs: attrs,
+      lod: null
     }
   }
   this.discCur = this.discSet[key]
@@ -20465,6 +20547,36 @@ proto._discLineHalf = function(pixelRatio) {
   return 0.5 * this.lineWidth * pixelRatio
 }
 
+// the discs a preview can thin out (0 when the markers are not discs)
+proto.lodPoints = function() {
+  return this.discActive ? this.vertexCount : 0
+}
+
+// A second vertex array of the same buffers with the element indices 0, k, 2k, ... for a preview of every
+// k-th disc; kept until k or the number of discs changes. Null when 32-bit element indices are missing.
+proto._discLod = function(set, k) {
+  var gl = this.gl
+  var count = Math.ceil(this.vertexCount / k)
+  var lod = set.lod
+  if(lod && lod.k === k && lod.count === count) return lod
+  if(this.lodIndex32 === undefined) {
+    this.lodIndex32 = !!((typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) ||
+                         gl.getExtension('OES_element_index_uint'))
+  }
+  if(!this.lodIndex32 || !count) return null
+  var index = new Uint32Array(count)
+  for(var i = 0; i < count; ++i) index[i] = i * k
+  if(lod) {
+    lod.elements.update(index)
+  } else {
+    lod = set.lod = {elements: createBuffer(gl, index, gl.ELEMENT_ARRAY_BUFFER)}
+    lod.vao = createVAO(gl, set.attrs, lod.elements, gl.UNSIGNED_INT)
+  }
+  lod.k = k
+  lod.count = count
+  return lod
+}
+
 function drawDisc(points, camera, pixelRatio, pick, hard) {
   var gl = points.gl
   var set = points.discCur
@@ -20509,18 +20621,26 @@ function drawDisc(points, camera, pixelRatio, pick, hard) {
     gl.colorMask(true, true, true, false)
   }
 
-  set.vao.bind()
-  set.vao.draw(gl.POINTS, points.vertexCount)
+  // a preview draws every lodStride-th disc through an index buffer; the pick pass draws them all
+  var vao = set.vao
+  var count = points.vertexCount
+  var lod = !pick && points.lodStride > 1 ? points._discLod(set, points.lodStride) : null
+  if(lod) {
+    vao = lod.vao
+    count = lod.count
+  }
+  vao.bind()
+  vao.draw(gl.POINTS, count)
   if(rimPass) {
     uniforms.rim = 1
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
     gl.depthMask(false)
-    set.vao.draw(gl.POINTS, points.vertexCount)
+    vao.draw(gl.POINTS, count)
     gl.depthMask(true)
     gl.disable(gl.BLEND)
   }
-  set.vao.unbind()
+  vao.unbind()
   if(a2c) {
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
     gl.colorMask(true, true, true, true)
@@ -21086,6 +21206,10 @@ proto.dispose = function() {
       this.discSet[k].shader.dispose()
       this.discSet[k].pickShader.dispose()
       this.discSet[k].vao.dispose()
+      if(this.discSet[k].lod) {
+        this.discSet[k].lod.vao.dispose()
+        this.discSet[k].lod.elements.dispose()
+      }
     }
     this.sizeBuffer.dispose()
     if(this.lineColorBuffer) this.lineColorBuffer.dispose()
