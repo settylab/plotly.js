@@ -1,0 +1,1 @@
+- Fix `scatter3d` allocating glyph outline vertices for markers without an outline, which cuts the vertex count of a circle marker from 104 to 60 [[#XXXX](https://github.com/plotly/plotly.js/pull/XXXX)]
