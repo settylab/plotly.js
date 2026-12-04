@@ -286,3 +286,245 @@ describe('scattergl scene.hidden', function() {
         .then(done, done.fail);
     });
 });
+
+describe('scattergl layout.lod', function() {
+    var gd;
+    var events;
+
+    beforeEach(function() {
+        gd = createGraphDiv();
+        events = [];
+    });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    var LOD = {minpoints: 1000, budget: 500, maxstride: 64, settle: 30};
+    function data() { return [trace(1000, 1), trace(501, 3), trace(250, 5)]; }
+    function layout(lod, extra) {
+        var l = {width: 400, height: 300, lod: JSON.parse(JSON.stringify(lod))};
+        for(var k in extra) l[k] = extra[k];
+        return l;
+    }
+    function scene() { return gd._fullLayout._plots.xy._scene; }
+    function listen() {
+        gd.on('plotly_lod', function(e) { events.push(e); });
+    }
+    function plot(d, l, config) {
+        return Plotly.newPlot(gd, d, l, config).then(listen);
+    }
+    function states() { return events.map(function(e) { return e.state + ':' + e.reason; }); }
+    // resolves when the scene reaches `state`
+    function when(state) {
+        return new Promise(function(resolve, reject) {
+            var t0 = Date.now();
+            (function poll() {
+                if(scene().lod.state === state) resolve();
+                else if(Date.now() - t0 > 3000) reject(new Error('never ' + state + ', still ' + scene().lod.state));
+                else setTimeout(poll, 5);
+            })();
+        });
+    }
+    function clear() {
+        gd._fullLayout._glcanvas.each(function(d) { if(d.regl) d.regl.clear({color: true, depth: true}); });
+    }
+    function pixels() {
+        var gl = gd._fullLayout._glcanvas.data()[0].regl._gl;
+        var px = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+        gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
+    }
+    function differ(a, b) {
+        var n = 0;
+        for(var i = 0; i < a.length; i++) if(a[i] !== b[i]) n++;
+        return n;
+    }
+
+    it('is off without layout.lod: the draws of before, no event, no layout key', function(done) {
+        var log;
+        Plotly.newPlot(gd, data(), {width: 400, height: 300})
+        .then(function() {
+            listen();
+            expect(gd._fullLayout.lod).toBeUndefined();
+            expect(scene().lod.state).toBe('off');
+            log = watch(gd);
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 501, 250]);
+            expect(log.elements.length).toBe(0);
+            expect(events.length).toBe(0);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('previews every k-th point, then draws the full picture, and says so', function(done) {
+        var log, full;
+        plot(data(), layout(LOD))
+        .then(function() {
+            // 1751 points, budget 500: every 4th
+            expect(gd._fullLayout.lod).toEqual(LOD);
+            expect(scene().lod.state).toBe('preview');
+            expect(scene().lod.stride).toBe(4);
+            expect(scene().lod.total).toBe(1751);
+            expect(scene().lod.shown).toBe(438);
+            log = watch(gd);
+            return when('full');
+        })
+        .then(function() {
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 501, 250]);
+            expect(states()).toEqual(['full:settle']);
+            expect(events[0]).toEqual({subplot: 'xy', state: 'full', stride: 4, shown: 1751, total: 1751, reason: 'settle'});
+            full = pixels();
+
+            // an edit: a preview through the index buffer, then the same full picture
+            log.reset();
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(log.elements.map(function(e) { return e[1]; })).toEqual([250, 126, 63]);
+            expect(log.arrays.length).toBe(0);
+            expect(events[1]).toEqual({subplot: 'xy', state: 'preview', stride: 4, shown: 438, total: 1751, reason: 'plot'});
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['full:settle', 'preview:plot', 'full:settle']);
+            log.restore();
+            full = pixels();
+            // the picture without the level of detail
+            return Plotly.relayout(gd, {'lod.minpoints': 0});
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('full');
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+            expect(differ(full, pixels())).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('restarts the wait with each draw request and settles once; a drag gives reason range', function(done) {
+        function drag(i) {
+            scene().update({range: [0.01 * i, 0.01 * i, 0.5, 0.5]});
+            clear();
+            scene().draw();
+        }
+        plot(data(), layout(LOD))
+        .then(function() { return when('full'); })
+        .then(function() {
+            events.length = 0;
+            drag(1);
+            drag(2);
+            return new Promise(function(r) { setTimeout(r, 15); });
+        })
+        .then(function() {
+            drag(3);
+            expect(scene().lod.state).toBe('preview');
+            return when('full');
+        })
+        .then(function() {
+            expect(states()).toEqual(['preview:range', 'full:settle']);
+        })
+        .then(done, done.fail);
+    });
+
+    it('draws in full at once on settle()', function(done) {
+        var log;
+        plot(data(), layout({minpoints: 1000, budget: 500, settle: 100000}))
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            log = watch(gd);
+            scene().lod.settle();
+            expect(scene().lod.state).toBe('full');
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 501, 250]);
+            expect(states()).toEqual(['full:settle']);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('counts visible points only: hidden traces and visibleCount', function(done) {
+        plot(data(), layout({minpoints: 800, budget: 500, settle: 100000}))
+        .then(function() {
+            expect(scene().lod.total).toBe(1751);
+            scene().visibleCount[0] = 100;
+            clear();
+            scene().draw();
+            // 851 visible points: every 2nd
+            expect(scene().lod.total).toBe(851);
+            expect(scene().lod.stride).toBe(2);
+            expect(events[events.length - 1]).toEqual({subplot: 'xy', state: 'preview', stride: 2, shown: 426, total: 851, reason: 'plot'});
+            scene().setHidden({1: true});
+            // 350 visible points: under minpoints, every point is drawn
+            expect(scene().lod.total).toBe(350);
+            expect(scene().lod.state).toBe('off');
+        })
+        .then(done, done.fail);
+    });
+
+    it('stays off below minpoints, in a static plot, with lines, a selection or a second subplot', function(done) {
+        plot(data(), layout({minpoints: 5000, budget: 500}))
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+            var d = data();
+            d[1].mode = 'lines+markers';
+            return plot(d, layout(LOD));
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+            var d = data();
+            d[0].selectedpoints = [1, 2, 3];
+            return plot(d, layout(LOD));
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+            var d = data();
+            d[2].xaxis = 'x2';
+            d[2].yaxis = 'y2';
+            return plot(d, layout(LOD, {grid: {rows: 1, columns: 2, pattern: 'independent'}}));
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+            expect(gd._fullLayout._plots.x2y2._scene.lod.state).toBe('off');
+            expect(events.length).toBe(0);
+            // a big single trace is drawn in a preview like any other
+            return plot([trace(120000, 7)], layout({minpoints: 1000, budget: 50000, settle: 100000}));
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            expect(scene().lod.stride).toBe(4);
+            return plot(data(), layout(LOD), {staticPlot: true});
+        })
+        .then(function() {
+            expect(scene().lod.state).toBe('off');
+        })
+        .then(done, done.fail);
+    });
+
+    it('leaves nothing pending after a purge during a preview', function(done) {
+        plot(data(), layout(LOD))
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            Plotly.purge(gd);
+            return new Promise(function(r) { setTimeout(r, 80); });
+        })
+        .then(function() {
+            expect(events.length).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('draws every point for an image', function(done) {
+        plot(data(), layout({minpoints: 1000, budget: 500, settle: 100000}))
+        .then(function() { return Plotly.toImage(gd, {format: 'png', width: 400, height: 300}); })
+        .then(function(url) {
+            expect(url.length).toBeGreaterThan(1000);
+            expect(scene().lod.state).toBe('preview');
+        })
+        .then(done, done.fail);
+    });
+});

@@ -3872,6 +3872,38 @@
      ]
     }
    },
+   "lod": {
+    "budget": {
+     "description": "The points a preview draws at most. The stride k is the smallest power of two, at least 2 and at most `maxstride`, that brings the visible points within it.",
+     "dflt": 2500000,
+     "editType": "none",
+     "min": 1,
+     "valType": "number"
+    },
+    "editType": "none",
+    "maxstride": {
+     "description": "The largest stride of a preview.",
+     "dflt": 64,
+     "editType": "none",
+     "min": 2,
+     "valType": "integer"
+    },
+    "minpoints": {
+     "description": "The number of visible scattergl points from which a draw shows a preview first: every k-th point of every trace, and all points once nothing has asked for a draw for `settle` milliseconds. 0 turns it off: every draw draws every point. Only for a graph whose WebGL traces are the scattergl markers of one subplot. The graph emits `plotly_lod` when the state changes.",
+     "dflt": 0,
+     "editType": "none",
+     "min": 0,
+     "valType": "number"
+    },
+    "role": "object",
+    "settle": {
+     "description": "How long after the last draw request the full picture is drawn, in milliseconds.",
+     "dflt": 150,
+     "editType": "none",
+     "min": 0,
+     "valType": "number"
+    }
+   },
    "map": {
     "_arrayAttrRegexps": [
      {}
