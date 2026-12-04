@@ -20997,10 +20997,13 @@ function createScene(options) {
     },
 
     setAspectratio: function(aspectratio) {
+      // AnnZarro: the pick buffers are out of date only if the ratio changed (plotly sets it at every plot call)
+      if(this.aspect[0] !== aspectratio.x || this.aspect[1] !== aspectratio.y || this.aspect[2] !== aspectratio.z) {
+        pickDirty = true
+      }
       this.aspect[0] = aspectratio.x
       this.aspect[1] = aspectratio.y
       this.aspect[2] = aspectratio.z
-      pickDirty = true
     },
 
     setBounds: function(axisIndex, range) {
@@ -21716,7 +21719,8 @@ function createScene(options) {
       obj.axes = scene.axes
 
       dirty = dirty || !!obj.dirty
-      pickDirty = pickDirty || !!obj.dirty
+      // AnnZarro: an update that changed nothing the pick pass reads (pickClean) leaves the pick buffers as they are
+      pickDirty = pickDirty || (!!obj.dirty && !obj.pickClean)
       var obb = obj.bounds
       if(obb) {
         var olo = obb[0]
@@ -21994,6 +21998,7 @@ function createScene(options) {
     dirty = false
     for(var i=0; i<numObjs; ++i) {
       objects[i].dirty = false
+      objects[i].pickClean = false
     }
   }
 
@@ -23192,14 +23197,14 @@ function discKind(glyphs, n) {
 proto._discBlocker = function(options) {
   var mode = this.markerRender
   if(mode !== 'disc' && mode !== 'auto') return 'markerRender is ' + mode
-  if(!options.position) return 'no positions'
+  if(!options.position && !options.positionsKept) return 'no positions'
   if(!this.useOrtho) return 'perspective sizing'
   for(var i = 0; i < 3; ++i) if(this.axesProject[i]) return 'axes projection'
   var angles = options.angle
   if(angles && (!isArrayOrTypedArray(angles) || angles.length)) return 'marker angle'
   var al = options.alignment
   if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
-  var kind = discKind(options.glyph, positionCount(options.position))
+  var kind = discKind(options.glyph, this._count(options))
   if(!kind) return 'symbol is not circle or circle-open'
   if(mode === 'auto' && !DISC_AUTO_OPAQUE && !this.hasAlpha && !hasAlphaColors(options.color, this.lineWidth > 0) &&
      !(this.lineWidth > 0 && hasAlphaColors(options.lineColor))) return 'opaque trace in auto mode'
@@ -23335,6 +23340,19 @@ proto._updateDiscFlat = function(options, points, n, outline) {
   var size = sizes ? +sizes : 12
   var pick = options.pick !== false
 
+  // AnnZarro: the same positions as at the last update (positionsKept): the position and id buffers stay, and so does
+  // the pick buffer when the size is the same (the pick pass reads neither colour nor opacity)
+  if(options.positionsKept) {
+    var fs = this.flatState
+    if(fs.n !== n || fs.pick !== pick || outline || fs.outline) return false
+    this.pickClean = fs.size === size && fs.kind === this._kind
+    fs.size = size
+    fs.kind = this._kind
+    fs.kept++
+    this.discConst = {color: color, size: size, noPick: !pick}
+    return true
+  }
+
   var lowerBound = [ Infinity, Infinity, Infinity]
   var upperBound = [-Infinity,-Infinity,-Infinity]
   var finite = true
@@ -23397,15 +23415,22 @@ proto._updateDiscFlat = function(options, points, n, outline) {
 
   if(positionArray) pool.free(positionArray)
   if(idArray) pool.free(idArray)
+  this.flatState = {n: n, pick: pick, outline: !!outline, size: size, kind: this._kind, kept: 0}
   return true
 }
 
 // Fill the disc buffers, 1 vertex per point. Returns false if the disc path cannot be used.
+// AnnZarro: the number of points of an update; with positionsKept, that of the buffers kept from the last one
+proto._count = function(options) {
+  return options.positionsKept ? this.flatState.n : positionCount(options.position)
+}
+
 proto._updateDisc = function(options) {
   var gl = this.gl
   var points = options.position
-  var n = positionCount(points)
+  var n = this._count(options)
   var kind = discKind(options.glyph, n)
+  this._kind = kind
   var outline = this.lineWidth > 0
   try {
     this._discSetup(kind, outline)
@@ -23414,7 +23439,7 @@ proto._updateDisc = function(options) {
     return false
   }
 
-  if(isFlatPositions(points)) {
+  if(isFlatPositions(points) || options.positionsKept) {
     var fc = options.color
     var flc = options.lineColor
     var perPoint = (isArrayOrTypedArray(fc) && isArrayOrTypedArray(fc[0])) || isArrayOrTypedArray(options.size) ||
@@ -23423,6 +23448,7 @@ proto._updateDisc = function(options) {
       if(!this._discSizeFits(options.size ? +options.size : 12)) return false
       return this._updateDiscFlat(options, points, n, outline)
     }
+    if(options.positionsKept) return false
     points = unflattenPositions(points)
   }
 
@@ -23897,10 +23923,25 @@ proto.update = function(options) {
   //Circle markers as 1 vertex discs
   if('markerRender' in options) this.markerRender = options.markerRender
   if('discHardEdge' in options) this.discHardEdge = !!options.discHardEdge
+  // AnnZarro: with positionsKept the caller sends no positions; if the buffers of the last update cannot serve
+  // this one, positionsMissing asks for them
+  var kept = !!options.positionsKept
+  this.positionsMissing = false
+  this.pickClean = false
+  if(!kept) this.flatState = null
+  else if(!this.flatState) {
+    this.positionsMissing = true
+    return
+  }
   this.discBlocker = this._discBlocker(options)
   this.discActive = false
   if(!this.discBlocker && this._updateDisc(options)) {
     this.discActive = true
+    return
+  }
+  if(kept) {
+    this.flatState = null
+    this.positionsMissing = true
     return
   }
   if(this.sizeBuffer) this.sizeBuffer.update(1) // release the disc buffers while glyphs are in use

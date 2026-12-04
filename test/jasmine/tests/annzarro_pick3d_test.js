@@ -241,3 +241,193 @@ describe('gl3d pick pass on demand', function() {
         .then(done, done.fail);
     });
 });
+
+describe('scatter3d positions kept across edits', function() {
+    var gd;
+    var N = 2000;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function scene() { return gd._fullLayout.scene._scene; }
+    function obj(i) { return scene().traces[gd._fullData[i].uid].scatterPlot; }
+    function layout() { return JSON.parse(JSON.stringify(LAYOUT)); }
+    // bytes given to the GPU by a step
+    function uploaded(step) {
+        var gl = scene().glplot.gl;
+        var bytes = 0;
+        var bd = gl.bufferData;
+        var bsd = gl.bufferSubData;
+        gl.bufferData = function(t, d) {
+            if(d && d.byteLength) bytes += d.byteLength;
+            return bd.apply(this, arguments);
+        };
+        gl.bufferSubData = function(t, o, d) {
+            if(d && d.byteLength) bytes += d.byteLength;
+            return bsd.apply(this, arguments);
+        };
+        return Promise.resolve(step()).then(function() {
+            gl.bufferData = bd;
+            gl.bufferSubData = bsd;
+            return bytes;
+        });
+    }
+    function expectKept(step, msg) {
+        var before = obj(0).flatState.kept;
+        var buffer = obj(0).pointBuffer.handle;
+        return uploaded(step).then(function(bytes) {
+            // nothing per point (the first translucent frame makes the 24 bytes of a full-screen triangle)
+            expect(bytes).toBeLessThan(100, msg);
+            expect(obj(0).flatState.kept).toBe(before + 1, msg);
+            expect(obj(0).pointBuffer.handle).toBe(buffer, msg);
+            expect(obj(0).discActive).toBe(true, msg);
+        });
+    }
+    function expectSent(step, atLeast, msg) {
+        return uploaded(step).then(function(bytes) {
+            expect(bytes).not.toBeLessThan(atLeast, msg);
+            expect(obj(0).positionsMissing).toBe(false, msg);
+        });
+    }
+
+    [false, true].forEach(function(skip) {
+        var extra = skip ? {hoverinfo: 'skip'} : {};
+        var name = skip ? ' (hoverinfo skip)' : '';
+
+        it('colour, size, opacity and layout edits upload nothing' + name, function(done) {
+            var a = cloud(N, extra);
+            Plotly.newPlot(gd, [a, cloud(N, extra, 7)], layout())
+            .then(function() {
+                return expectKept(function() { return Plotly.restyle(gd, 'marker.color', 'red', [0]); }, 'colour');
+            })
+            .then(function() {
+                expect(obj(0).discConst.color.slice(0, 3)).toEqual([1, 0, 0]);
+                return expectKept(function() { return Plotly.restyle(gd, 'marker.size', 6); }, 'size');
+            })
+            .then(function() {
+                expect(obj(0).discConst.size).not.toBe(10);
+                return expectKept(function() { return Plotly.restyle(gd, 'marker.opacity', 0.5); }, 'opacity');
+            })
+            .then(function() {
+                expect(obj(0).hasAlpha).toBe(true);
+                return expectKept(function() { return Plotly.relayout(gd, 'scene.bgcolor', '#eee'); }, 'background');
+            })
+            .then(function() {
+                // new view objects of the same buffer ranges are the same data
+                return expectKept(function() {
+                    return Plotly.restyle(gd, {x: [a.x.subarray(0)], y: [a.y.subarray(0)], z: [a.z.subarray(0)]}, [0]);
+                }, 'new views');
+            })
+            .then(function() {
+                expect(obj(0).vertexCount).toBe(N);
+                expect(obj(0).points === null).toBe(skip);
+            })
+            .then(done, done.fail);
+        });
+
+        it('new data, a new scale, datarevision and other marker paths send the positions' + name, function(done) {
+            var a = cloud(N, extra);
+            var P = 12 * N;
+            Plotly.newPlot(gd, [a], layout())
+            .then(function() {
+                return expectSent(function() { return Plotly.restyle(gd, {x: [f32(N, 99)]}, [0]); }, P, 'new array');
+            })
+            .then(function() {
+                expect(obj(0).flatState.kept).toBe(0);
+                var x2 = f32(N, 99);
+                x2[0] = 3;
+                return expectSent(function() { return Plotly.restyle(gd, {x: [x2]}, [0]); }, P, 'new scale');
+            })
+            .then(function() {
+                gd.data[0].y[5] = 0.123;
+                return expectSent(function() { return Plotly.relayout(gd, 'datarevision', 5); }, P, 'datarevision');
+            })
+            .then(function() {
+                expect(obj(0).flatState.kept).toBe(0);
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.line.width', 2); }, P, 'outline');
+            })
+            .then(function() {
+                expect(obj(0).discOutline).toBe(true);
+                // an outlined cloud keeps nothing
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.color', 'green'); }, P, 'colour with outline');
+            })
+            .then(function() {
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.line.width', 0); }, P, 'outline off');
+            })
+            .then(function() {
+                var colours = [];
+                for(var i = 0; i < N; i++) colours.push(i % 2 ? 'red' : 'blue');
+                return expectSent(function() { return Plotly.restyle(gd, {'marker.color': [colours]}); }, P, 'colour array');
+            })
+            .then(function() {
+                expect(obj(0).discConst).toBe(null);
+                expect(obj(0).flatState).toBe(null);
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.color', 'blue'); }, P, 'back to one colour');
+            })
+            .then(function() {
+                expect(obj(0).flatState.kept).toBe(0);
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.symbol', 'square'); }, P, 'glyph symbol');
+            })
+            .then(function() {
+                expect(obj(0).discActive).toBe(false);
+                return expectSent(function() { return Plotly.restyle(gd, 'marker.symbol', 'circle'); }, P, 'back to discs');
+            })
+            .then(function() {
+                expect(obj(0).discActive).toBe(true);
+                return expectSent(function() {
+                    return Plotly.restyle(gd, 'hoverinfo', skip ? 'all' : 'skip');
+                }, skip ? 4 * N : 0, 'pick ids come and go with hoverinfo skip');
+            })
+            .then(function() {
+                expect(obj(0).discConst.noPick).toBe(!skip);
+                expect(obj(0).flatState.kept).toBe(0);
+            })
+            .then(done, done.fail);
+        });
+    });
+
+    it('a colour or opacity edit leaves the pick buffer as it is; a size edit does not', function(done) {
+        var n0;
+        var first;
+        var trail = [];
+        function draws() { return scene().glplot.pickStats.draws; }
+        Plotly.newPlot(gd, [cloud(3000), cloud(3000, {}, 7)], layout())
+        .then(delay(900))
+        // warm up: the first plot call after newPlot is followed by one pick pass, also for a colour edit
+        .then(function() { return Plotly.restyle(gd, 'marker.color', 'orange', [1]); })
+        .then(delay(500))
+        .then(function() {
+            gd.on('plotly_hover', function(e) { trail.push(e.points[0].curveNumber + ':' + e.points[0].pointNumber); });
+            mouseEvent('mousemove', 300, 200);
+        })
+        .then(delay(100))
+        .then(function() {
+            first = trail[trail.length - 1];
+            expect(first).toBeDefined();
+            mouseEvent('mousemove', 5, 5);
+            n0 = draws();
+            return Plotly.restyle(gd, 'marker.color', 'green', [0]);
+        })
+        .then(function() { return Plotly.restyle(gd, 'marker.opacity', 0.6); })
+        .then(delay(500))
+        .then(function() {
+            trail.length = 0;
+            mouseEvent('mousemove', 300, 200);
+        })
+        .then(delay(100))
+        .then(function() {
+            expect(draws()).toBe(n0, 'no pick pass after colour and opacity');
+            expect(trail[trail.length - 1]).toBe(first);
+            mouseEvent('mousemove', 5, 5);
+            return Plotly.restyle(gd, 'marker.size', 20);
+        })
+        .then(delay(500))
+        .then(function() {
+            expect(draws()).toBe(n0 + 1, 'one pass after the size changed');
+        })
+        .then(done, done.fail);
+    });
+});
