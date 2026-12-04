@@ -747,7 +747,7 @@ Scatter.prototype.update = function () {
 
         // AnnZarro: x and y as given ({x, y, count, rev}, Float32Arrays): syncXY
         // has uploaded them, and the draw reads them at their offsets
-        if (_positions.x && _positions.y) {
+        if (isFloat32(_positions.x) && isFloat32(_positions.y)) {
           group.xy = _positions;
           group.count = _positions.count == null ? Math.min(_positions.x.length, _positions.y.length) : _positions.count;
           group.bounds = null;
@@ -763,6 +763,42 @@ Scatter.prototype.update = function () {
           return _positions;
         }
         group.xy = group.xAttr = group.yAttr = group.pieces = null;
+        // separate buffers for x/y coordinates (regl buffers with offset and
+        // stride, as regl-splom gives them, or arrays)
+        if (_positions.x || _positions.y) {
+          if (_positions.x.length) {
+            group.xAttr = {
+              buffer: regl.buffer(_positions.x),
+              offset: 0,
+              stride: 4,
+              count: _positions.x.length
+            };
+          } else {
+            group.xAttr = {
+              buffer: _positions.x.buffer,
+              offset: _positions.x.offset * 4 || 0,
+              stride: (_positions.x.stride || 1) * 4,
+              count: _positions.x.count
+            };
+          }
+          if (_positions.y.length) {
+            group.yAttr = {
+              buffer: regl.buffer(_positions.y),
+              offset: 0,
+              stride: 4,
+              count: _positions.y.length
+            };
+          } else {
+            group.yAttr = {
+              buffer: _positions.y.buffer,
+              offset: _positions.y.offset * 4 || 0,
+              stride: (_positions.y.stride || 1) * 4,
+              count: _positions.y.count
+            };
+          }
+          group.count = Math.max(group.xAttr.count, group.yAttr.count);
+          return _positions;
+        }
         // AnnZarro: typed positions are kept as given (no Float64 copy); a
         // Float32Array is uploaded as is, with no fract32 half
         var isF32 = _positions instanceof Float32Array;
@@ -997,7 +1033,10 @@ Scatter.prototype.update = function () {
 function xyOf(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null;
   var p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points;
-  return p && p.x && p.y && ArrayBuffer.isView(p.x) && ArrayBuffer.isView(p.y) ? p : null;
+  return p && isFloat32(p.x) && isFloat32(p.y) ? p : null;
+}
+function isFloat32(v) {
+  return Object.prototype.toString.call(v) === '[object Float32Array]';
 }
 function hasPositions(options) {
   return options === null || (options && typeof options === 'object' && (Array.isArray(options) || ArrayBuffer.isView(options) ||
@@ -1244,7 +1283,7 @@ function destroyGroup(group) {
 function typedPositionsOf(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null;
   var p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points;
-  return p && (ArrayBuffer.isView(p) || p.x && ArrayBuffer.isView(p.x)) ? p : null;
+  return p && (ArrayBuffer.isView(p) || isFloat32(p.x) && isFloat32(p.y)) ? p : null;
 }
 
 // AnnZarro: the groups for an update in which a group's typed positions
