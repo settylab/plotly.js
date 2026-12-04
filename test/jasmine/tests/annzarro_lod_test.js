@@ -365,7 +365,7 @@ describe('scattergl layout.lod', function() {
         plot(data(), layout(LOD))
         .then(function() {
             // 1751 points, budget 500: every 4th
-            expect(gd._fullLayout.lod).toEqual(LOD);
+            expect(gd._fullLayout.lod).toEqual({minpoints: 1000, budget: 500, maxstride: 64, settle: 30, slice: 5000000});
             expect(scene().lod.state).toBe('preview');
             expect(scene().lod.stride).toBe(4);
             expect(scene().lod.total).toBe(1751);
@@ -514,6 +514,194 @@ describe('scattergl layout.lod', function() {
         })
         .then(function() {
             expect(events.length).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    // the full picture in parts
+    var PARTS = {minpoints: 1000, budget: 500, maxstride: 64, settle: 40, slice: 400};
+    function glOf() { return gd._fullLayout._glcanvas.data()[0].regl._gl; }
+    function canvas() { return gd.querySelector('.gl-canvas-context'); }
+    function cover() { return gd.querySelector('.gl-lod-cover'); }
+    function wait(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+    // a timer query whose result comes when the spec says so (null: the extension is missing)
+    function fakeTimer(missing) {
+        var gl = glOf();
+        var orig = gl.getExtension;
+        var f = {
+            available: false, begun: 0, deleted: 0,
+            QUERY_RESULT_AVAILABLE_EXT: 1, TIME_ELAPSED_EXT: 2,
+            createQueryEXT: function() { return {}; },
+            deleteQueryEXT: function() { f.deleted++; },
+            beginQueryEXT: function() { f.begun++; },
+            endQueryEXT: function() {},
+            getQueryObjectEXT: function() { return f.available; }
+        };
+        gl.getExtension = function(name) {
+            return name === 'EXT_disjoint_timer_query' ? (missing ? null : f) : orig.call(gl, name);
+        };
+        f.restore = function() { gl.getExtension = orig; };
+        return f;
+    }
+
+    it('draws the full picture in parts under a copy of the preview, each part when the GPU has finished the last', function(done) {
+        var log, timer, full;
+        plot(data(), layout(PARTS))
+        .then(function() {
+            timer = fakeTimer();
+            log = watch(gd);
+            return wait(200);
+        })
+        .then(function() {
+            // the first part is out and its query is pending: nothing more is issued
+            expect(timer.begun).toBe(1);
+            expect(log.arrays).toEqual([[log.gl.POINTS, 0, 400]]);
+            expect(scene().lod.state).toBe('preview');
+            // the canvas is not shown while it holds a part; the copy of the preview is
+            expect(canvas().style.visibility).toBe('hidden');
+            expect(cover().style.display).toBe('');
+            expect(cover().width).toBe(canvas().width);
+            expect(cover().height).toBe(canvas().height);
+            expect(cover().style.width).toBe(canvas().style.width);
+            timer.available = true;
+            return when('full');
+        })
+        .then(function() {
+            expect(log.arrays).toEqual([
+                [log.gl.POINTS, 0, 400],
+                [log.gl.POINTS, 400, 400],
+                [log.gl.POINTS, 800, 200], [log.gl.POINTS, 0, 200],
+                [log.gl.POINTS, 200, 301], [log.gl.POINTS, 0, 99],
+                [log.gl.POINTS, 99, 151]
+            ]);
+            expect(timer.begun).toBe(5);
+            expect(canvas().style.visibility).toBe('');
+            expect(cover().style.display).toBe('none');
+            expect(cover().width).toBe(0);
+            expect(states()).toEqual(['full:settle']);
+            timer.restore();
+            log.restore();
+            full = pixels();
+            return Plotly.relayout(gd, {'lod.minpoints': 0});
+        })
+        .then(function() {
+            clear();
+            scene().draw();
+            expect(scene().lod.state).toBe('off');
+            expect(differ(full, pixels())).toBe(0);
+        })
+        .then(done, done.fail);
+    });
+
+    it('waits for the GPU with readPixels when there is no timer query', function(done) {
+        var gl, rp;
+        var reads = 0;
+        plot(data(), layout(PARTS))
+        .then(function() {
+            fakeTimer(true);
+            gl = glOf();
+            rp = gl.readPixels;
+            gl.readPixels = function(x, y, w, h) {
+                if(w === 1 && h === 1) reads++;
+                return rp.apply(gl, arguments);
+            };
+            return when('full');
+        })
+        .then(function() {
+            // five parts, a wait after each but the last
+            expect(reads).toBe(4);
+            expect(canvas().style.visibility).toBe('');
+            gl.readPixels = rp;
+        })
+        .then(done, done.fail);
+    });
+
+    it('drops the parts that are left when a draw is asked for, and previews again', function(done) {
+        var log, timer;
+        plot(data(), layout(PARTS))
+        .then(function() {
+            timer = fakeTimer();
+            return wait(200);
+        })
+        .then(function() {
+            expect(timer.begun).toBe(1);
+            log = watch(gd);
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            // the preview is on the canvas, shown; the pending query is let go
+            expect(log.elements.map(function(e) { return e[1]; })).toEqual([250, 126, 63]);
+            expect(log.arrays.length).toBe(0);
+            expect(canvas().style.visibility).toBe('');
+            expect(cover().style.display).toBe('none');
+            expect(timer.deleted).toBe(1);
+            expect(scene().lod.state).toBe('preview');
+            timer.available = true;
+            return when('full');
+        })
+        .then(function() {
+            // one full picture, from its start
+            expect(log.arrays.length).toBe(7);
+            expect(log.arrays[0]).toEqual([log.gl.POINTS, 0, 400]);
+            expect(states()).toEqual(['full:settle']);
+            timer.restore();
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('settles, loses its context or is purged in the middle of the parts with nothing left pending', function(done) {
+        var log, timer;
+        plot(data(), layout(PARTS))
+        .then(function() {
+            timer = fakeTimer();
+            return wait(200);
+        })
+        .then(function() {
+            log = watch(gd);
+            scene().lod.settle();
+            expect(scene().lod.state).toBe('full');
+            expect(log.arrays.map(function(a) { return a[2]; })).toEqual([1000, 501, 250]);
+            expect(canvas().style.visibility).toBe('');
+            timer.available = true;
+            return wait(100);
+        })
+        .then(function() {
+            expect(log.arrays.length).toBe(3);
+            expect(timer.begun).toBe(1);
+
+            // a context loss during the parts
+            timer.available = false;
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.6]});
+        })
+        .then(function() { return wait(200); })
+        .then(function() {
+            expect(timer.begun).toBe(2);
+            expect(canvas().style.visibility).toBe('hidden');
+            gd.emit('plotly_webglcontextlost', {});
+            expect(canvas().style.visibility).toBe('');
+            timer.available = true;
+            return wait(100);
+        })
+        .then(function() {
+            expect(timer.begun).toBe(2);
+
+            // a purge during the parts
+            timer.available = false;
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.7]});
+        })
+        .then(function() { return wait(200); })
+        .then(function() {
+            expect(timer.begun).toBe(3);
+            expect(cover().parentNode).not.toBe(null);
+            timer.restore();
+            log.restore();
+            Plotly.purge(gd);
+            expect(gd.querySelector('.gl-lod-cover')).toBe(null);
+            return wait(100);
+        })
+        .then(function() {
+            expect(timer.begun).toBe(3);
         })
         .then(done, done.fail);
     });

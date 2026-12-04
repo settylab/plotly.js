@@ -40,6 +40,17 @@ module.exports = {
             editType: 'none',
             description: 'How long after the last draw request the full picture is drawn, in milliseconds.'
         },
+        slice: {
+            valType: 'number',
+            min: 0,
+            dflt: 5000000,
+            editType: 'none',
+            description: [
+                'The points of one part of the full picture. The full picture is drawn in parts,',
+                'each when the GPU has finished the one before, so that a draw request in between',
+                'does not wait for the whole of it. 0 draws it in one part.'
+            ].join(' ')
+        },
         editType: 'none'
     }
 };

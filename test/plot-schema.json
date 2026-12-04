@@ -3902,6 +3902,13 @@
      "editType": "none",
      "min": 0,
      "valType": "number"
+    },
+    "slice": {
+     "description": "The points of one part of the full picture. The full picture is drawn in parts, each when the GPU has finished the one before, so that a draw request in between does not wait for the whole of it. 0 draws it in one part.",
+     "dflt": 5000000,
+     "editType": "none",
+     "min": 0,
+     "valType": "number"
     }
    },
    "map": {
