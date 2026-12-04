@@ -99,6 +99,8 @@ proto.prepareOptions = function() {
         axes: scene.axesOptions,
         spikes: scene.spikeOptions,
         pickRadius: 10,
+        // AnnZarro: a static scene is never queried, so it draws no pick pass ahead of a query
+        pickIdleDelay: scene.staticMode ? 0 : 120,
         snapToData: true,
         autoScale: true,
         autoBounds: false,

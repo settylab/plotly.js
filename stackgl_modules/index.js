@@ -20980,6 +20980,14 @@ function createScene(options) {
     mouseListener: null,
     _stopped: false,
 
+    // AnnZarro: the pick pass. 'lazy': drawn when a pointer event queries it, or pickIdleDelay ms after the last
+    // frame that changed it (0: never ahead of the query). 'eager': drawn in every frame that changed it (upstream).
+    // While pickHold is set (a preview frame is on screen) no pass is drawn and nothing is queried.
+    pickMode:      options.pickMode || 'lazy',
+    pickIdleDelay: options.pickIdleDelay === undefined ? 120 : options.pickIdleDelay,
+    pickHold:      false,
+    pickStats:     {draws: 0},
+
     getAspectratio: function() {
       return {
         x: this.aspect[0],
@@ -21136,6 +21144,10 @@ function createScene(options) {
     }
 
     scene._stopped = true
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
 
     window.removeEventListener('resize', resizeListener)
     canvas.removeEventListener('webglcontextlost', checkContextLoss)
@@ -21202,7 +21214,11 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        for(var i=0; i<numPick; ++i) {
+        if(scene.pickMode === 'lazy') {
+          ensurePick()
+        }
+
+        for(var i=0; i<numPick && !scene.pickHold; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -21271,11 +21287,56 @@ function createScene(options) {
 
   canvas.addEventListener('webglcontextlost', checkContextLoss)
 
+  var pickTimer = null
+  var pickFrameSeen = false
+
+  // AnnZarro: draw the pick buffers and read them back now, if they are out of date
+  function ensurePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!pickDirty || !pickFrameSeen || scene.pickHold || scene._stopped || scene.contextLost) {
+      return
+    }
+    pickDirty = false
+    renderPick()
+    if(scene.contextLost) {
+      return
+    }
+    for(var j=0; j<pickBuffers.length; ++j) {
+      pickBuffers[j].sync()
+    }
+  }
+  scene.ensurePick = ensurePick
+
+  // AnnZarro: the pick pass ahead of the first query, once the scene is at rest
+  function schedulePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!(scene.pickIdleDelay > 0) || scene.pickHold) {
+      return
+    }
+    pickTimer = setTimeout(function() {
+      pickTimer = null
+      if(scene._prevButtons) {
+        // nothing is queried while a button is held: look again later
+        schedulePick()
+      } else {
+        ensurePick()
+      }
+    }, scene.pickIdleDelay)
+  }
+
   //Render the scene for mouse picking
   function renderPick() {
     if(checkContextLoss()) {
       return
     }
+
+    scene.pickStats.draws++
 
     gl.colorMask(true, true, true, true)
     gl.depthMask(true)
@@ -21739,9 +21800,15 @@ function createScene(options) {
     }
 
     //If state changed, then redraw pick buffers
+    pickFrameSeen = true
     if(pickDirty) {
-      pickDirty = false
-      renderPick()
+      if(scene.pickMode === 'lazy') {
+        // AnnZarro: not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
+        schedulePick()
+      } else {
+        pickDirty = false
+        renderPick()
+      }
     }
 
     //Recalculate pixel data
@@ -24529,6 +24596,18 @@ proto.query = function(x, y, radius) {
      c0,
      [c1, c2, c3],
      Math.sqrt(closest[2]))
+}
+
+// AnnZarro: read the buffer back now (a pick pass drawn on demand is queried at once)
+proto.sync = function() {
+  if(!this.gl) {
+    return
+  }
+  if(this._readTimeout) {
+    clearTimeout(this._readTimeout)
+  }
+  this._readCallback()
+  this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null)
 }
 
 proto.dispose = function() {
