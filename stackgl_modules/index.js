@@ -20986,6 +20986,8 @@ function createScene(options) {
     pickMode:      options.pickMode || 'lazy',
     pickIdleDelay: options.pickIdleDelay === undefined ? 120 : options.pickIdleDelay,
     pickHold:      false,
+    // AnnZarro: query the pick buffers only when the main button goes down (hover is off): pointer moves draw nothing
+    pickOnPress:   false,
     pickStats:     {draws: 0},
 
     getAspectratio: function() {
@@ -21217,11 +21219,12 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        if(scene.pickMode === 'lazy') {
+        var pickNow = !scene.pickHold && (!scene.pickOnPress || ((buttons & 1) && !(scene._prevButtons & 1)))
+        if(pickNow && scene.pickMode === 'lazy') {
           ensurePick()
         }
 
-        for(var i=0; i<numPick && !scene.pickHold && !pickEmpty; ++i) {
+        for(var i=0; i<numPick && pickNow && !pickEmpty; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -21334,7 +21337,7 @@ function createScene(options) {
       clearTimeout(pickTimer)
       pickTimer = null
     }
-    if(!(scene.pickIdleDelay > 0) || scene.pickHold) {
+    if(!(scene.pickIdleDelay > 0) || scene.pickHold || scene.pickOnPress) {
       return
     }
     pickTimer = setTimeout(function() {

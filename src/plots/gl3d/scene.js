@@ -470,13 +470,16 @@ proto.render = function() {
             pointData.bbox = bbox[0];
         }
 
+        // AnnZarro: hovermode false emits no hover events (upstream emitted
+        // them and only left the label out)
+        var hoverOn = !!scene.fullSceneLayout.hovermode;
         if(selection.distance < 5 && (selection.buttons || tabletmode)) {
             gd.emit('plotly_click', eventData);
-        } else {
+        } else if(hoverOn) {
             gd.emit('plotly_hover', eventData);
         }
 
-        this.oldEventData = eventData;
+        this.oldEventData = hoverOn ? eventData : undefined;
     } else {
         Fx.loneUnhover(svgContainer);
         if(this.oldEventData) gd.emit('plotly_unhover', this.oldEventData);
@@ -1161,6 +1164,10 @@ proto.updateFx = function(dragmode, hovermode) {
 
     // to put dragmode and hovermode on the same grounds from relayout
     scene.fullSceneLayout.hovermode = hovermode;
+
+    // AnnZarro: without hover the scene is picked only when the button goes
+    // down (for plotly_click): pointer moves cost nothing
+    if(scene.glplot) scene.glplot.pickOnPress = !hovermode;
 };
 
 function flipPixels(pixels, w, h) {

@@ -231,6 +231,47 @@ describe('gl3d pick pass on demand', function() {
         .then(done, done.fail);
     });
 
+    it('hovermode false picks only when the button goes down: no hover events, plotly_click works', function(done) {
+        var ev = [];
+        var L = layout();
+        L.scene.hovermode = false;
+        Plotly.newPlot(gd, [cloud(3000)], L)
+        .then(delay(900))
+        .then(function() {
+            ['plotly_hover', 'plotly_unhover', 'plotly_click'].forEach(function(n) {
+                gd.on(n, function(e) { ev.push(n.slice(7) + (e && e.points ? ':' + e.points[0].pointNumber : '')); });
+            });
+            expect(glplot().pickOnPress).toBe(true);
+            expect(draws()).toBe(0, 'no pass ahead of a query');
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(draws()).toBe(0, 'pointer moves query nothing');
+            expect(ev).toEqual([]);
+            mouseEvent('mousedown', 300, 200, {buttons: 1});
+        })
+        .then(delay(100))
+        .then(function() {
+            expect(draws()).toBe(1);
+            expect(ev.length).toBeGreaterThan(0);
+            ev.forEach(function(e) { expect(e.slice(0, 6)).toBe('click:'); });
+            mouseEvent('mouseup', 300, 200);
+        })
+        .then(delay(100))
+        .then(function() {
+            ev.length = 0;
+            return Plotly.relayout(gd, 'scene.hovermode', 'closest');
+        })
+        .then(function() {
+            expect(glplot().pickOnPress).toBe(false);
+            return moves(PATH);
+        })
+        .then(function() {
+            expect(ev.filter(function(e) { return e.slice(0, 6) === 'hover:'; }).length).toBeGreaterThan(0);
+        })
+        .then(done, done.fail);
+    });
+
     it('a purge with a pending idle timer does not throw', function(done) {
         Plotly.newPlot(gd, [cloud(3000)], layout())
         .then(delay(50))
