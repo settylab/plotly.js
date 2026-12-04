@@ -6621,6 +6621,16 @@
             }
           }
         },
+        "datascale": {
+          "description": "Determines which traces set the scale that the data of this scene is drawn at. With *visible*, hiding or showing a trace that changes the extent of the data changes the scale, and the positions of every trace are converted and uploaded again. With *all*, traces that are hidden with `visible: *legendonly*` count as well, so hiding and showing them leaves the positions of the other traces as they are.",
+          "dflt": "visible",
+          "editType": "plot",
+          "valType": "enumerated",
+          "values": [
+            "visible",
+            "all"
+          ]
+        },
         "domain": {
           "column": {
             "description": "If there is a layout grid, use the domain for this column in the grid for this scene subplot.",
@@ -6706,6 +6716,17 @@
           "values": [
             "closest",
             false
+          ]
+        },
+        "markerrender": {
+          "description": "Sets how circle markers of *scatter3d* traces are drawn. The symbols *circle* and *circle-open* have two forms. *glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default. *disc* draws each marker as one round point sprite. It needs far less memory and draws faster. The edge of a disc differs from the edge of a glyph by about one pixel. A marker with another symbol, a projection on the axes, or a size above the point size limit of the GPU is drawn as a glyph. *auto* is currently the same as *disc*.",
+          "dflt": "glyph",
+          "editType": "plot",
+          "valType": "enumerated",
+          "values": [
+            "glyph",
+            "disc",
+            "auto"
           ]
         },
         "oit": {
