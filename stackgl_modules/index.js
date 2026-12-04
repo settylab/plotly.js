@@ -18881,6 +18881,14 @@ function createScene(options) {
     mouseListener: null,
     _stopped: false,
 
+    // The pick pass. 'lazy': drawn when a pointer event queries it, or pickIdleDelay ms after the last
+    // frame that changed it (0: never ahead of the query). 'eager': drawn in every frame that changed it (upstream).
+    pickMode:      options.pickMode || 'lazy',
+    pickIdleDelay: options.pickIdleDelay === undefined ? 120 : options.pickIdleDelay,
+    // Query the pick buffers only when the main button goes down (hover is off): pointer moves draw nothing
+    pickOnPress:   false,
+    pickStats:     {draws: 0},
+
     getAspectratio: function() {
       return {
         x: this.aspect[0],
@@ -19037,6 +19045,10 @@ function createScene(options) {
     }
 
     scene._stopped = true
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
 
     window.removeEventListener('resize', resizeListener)
     canvas.removeEventListener('webglcontextlost', checkContextLoss)
@@ -19101,7 +19113,12 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        for(var i=0; i<numPick; ++i) {
+        var pickNow = !scene.pickOnPress || ((buttons & 1) && !(scene._prevButtons & 1))
+        if(pickNow && scene.pickMode === 'lazy') {
+          ensurePick()
+        }
+
+        for(var i=0; i<numPick && pickNow && !pickEmpty; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -19129,17 +19146,27 @@ function createScene(options) {
         }
       }
 
+      // A hover that changes nothing in the picture needs no frame: the axis spikes are off and the
+      // hovered cloud is not drawn larger (highlightScale 1, as plotly sets it). The render callback alone
+      // then gives the hover label and events, as it does from the frame.
+      var e = spikes.enabled
+      var still = !e[0] && !e[1] && !e[2] && !!scene.onrender && pickFrameSeen &&
+                  (!prevObj || prevObj.highlightScale === 1) &&
+                  (!selection.object || selection.object.highlightScale === 1)
       if(prevObj && prevObj !== selection.object) {
         if(prevObj.highlight) {
           prevObj.highlight(null)
         }
-        dirty = true
+        dirty = dirty || !still
       }
       if(selection.object) {
         if(selection.object.highlight) {
           selection.object.highlight(selection.data)
         }
-        dirty = true
+        dirty = dirty || !still
+      }
+      if(still && !dirty && (prevObj || selection.object)) {
+        scene.onrender()
       }
 
       change = change || (selection.object !== prevObj)
@@ -19170,11 +19197,77 @@ function createScene(options) {
 
   canvas.addEventListener('webglcontextlost', checkContextLoss)
 
+  var pickTimer = null
+  var pickFrameSeen = false
+  var pickEmpty = false
+
+  // True if some object that is drawn into a pick buffer can be picked
+  function anyPickable() {
+    for(var i=0; i<objects.length; ++i) {
+      if(pickBufferIds[i] >= 0 && objects[i].drawPick && !objects[i].noPick) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // Draw the pick buffers and read them back now, if they are out of date
+  function ensurePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!pickDirty || !pickFrameSeen || scene._stopped || scene.contextLost) {
+      return
+    }
+    pickDirty = false
+    renderPick()
+    // the pick pass draws at pixel ratio 1; objects read their own ratio when a query follows (mesh pick)
+    for(var i=0; i<objects.length; ++i) {
+      objects[i].pixelRatio = scene.pixelRatio
+    }
+    if(scene.contextLost || pickEmpty) {
+      return
+    }
+    for(var j=0; j<pickBuffers.length; ++j) {
+      pickBuffers[j].sync()
+    }
+  }
+  scene.ensurePick = ensurePick
+
+  // The pick pass ahead of the first query, once the scene is at rest
+  function schedulePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!(scene.pickIdleDelay > 0) || scene.pickOnPress) {
+      return
+    }
+    pickTimer = setTimeout(function() {
+      pickTimer = null
+      if(scene._prevButtons) {
+        // nothing is queried while a button is held: look again later
+        schedulePick()
+      } else {
+        ensurePick()
+      }
+    }, scene.pickIdleDelay)
+  }
+
   //Render the scene for mouse picking
   function renderPick() {
     if(checkContextLoss()) {
       return
     }
+
+    // Nothing can be picked (every trace has hoverinfo 'skip'): no pass, and no query reads the buffers
+    pickEmpty = !anyPickable()
+    if(pickEmpty) {
+      return
+    }
+
+    scene.pickStats.draws++
 
     gl.colorMask(true, true, true, true)
     gl.depthMask(true)
@@ -19340,9 +19433,15 @@ function createScene(options) {
     }
 
     //If state changed, then redraw pick buffers
+    pickFrameSeen = true
     if(pickDirty) {
-      pickDirty = false
-      renderPick()
+      if(scene.pickMode === 'lazy') {
+        // Not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
+        schedulePick()
+      } else {
+        pickDirty = false
+        renderPick()
+      }
     }
 
     //Recalculate pixel data
@@ -20169,6 +20268,11 @@ proto.pick = function(selected) {
   if(selected.id !== this.pickId) {
     return null
   }
+  // A cloud that is never picked gives no hit. Nor does one with more points than the 24 bits of the point index
+  // in the pick buffer can tell apart (the last value means none): its ids would name other points
+  if(this.noPick || this.pointCount > 16777215) {
+    return null
+  }
   var x = selected.value[2] + (selected.value[1]<<8) + (selected.value[0]<<16)
   if(x >= this.pointCount || x < 0) {
     return null
@@ -20310,6 +20414,9 @@ proto.update = function(options) {
 
   //Set dirty flag
   this.dirty = true
+
+  // A cloud that is never picked (hoverinfo 'skip'). The scene draws no pick pass when no object can be picked.
+  if('pick' in options) this.noPick = options.pick === false
 
   //Create new buffers
   var points = options.position
@@ -20868,6 +20975,18 @@ proto.query = function(x, y, radius) {
      c0,
      [c1, c2, c3],
      Math.sqrt(closest[2]))
+}
+
+// Read the buffer back now (a pick pass drawn on demand is queried at once)
+proto.sync = function() {
+  if(!this.gl) {
+    return
+  }
+  if(this._readTimeout) {
+    clearTimeout(this._readTimeout)
+  }
+  this._readCallback()
+  this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null)
 }
 
 proto.dispose = function() {
