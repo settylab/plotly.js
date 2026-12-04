@@ -276,3 +276,77 @@ describe('scatter3d disc outline', function() {
         .then(done, done.fail);
     });
 });
+
+describe('regl-scatter2d {x, y} positions', function() {
+    var createScatter = require('regl-scatter2d');
+    var gd, regl, sc, uploads, segment;
+
+    beforeEach(function(done) {
+        gd = createGraphDiv();
+        segment = createScatter.xySegment;
+        uploads = [];
+        Plotly.newPlot(gd, [{type: 'scattergl', mode: 'markers', x: [0, 1], y: [0, 1]}]).then(function() {
+            regl = gd._fullLayout._glcanvas.data()[0].regl;
+            sc = createScatter(regl);
+            ['bufferData', 'bufferSubData'].forEach(function(name) {
+                var orig = WebGLRenderingContext.prototype[name];
+                spyOn(WebGLRenderingContext.prototype, name).and.callFake(function() {
+                    var d = arguments[name === 'bufferData' ? 1 : 2];
+                    if(d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
+                    return orig.apply(this, arguments);
+                });
+            });
+        }).then(done, done.fail);
+    });
+    afterEach(function() {
+        createScatter.xySegment = segment;
+        sc.destroy();
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function opts(x, y, a, b, rev) {
+        return {positions: {x: x.subarray(a, b), y: y.subarray(a, b), count: b - a, rev: rev}, size: 5, color: 'red'};
+    }
+    function sum() { return uploads.reduce(function(a, b) { return a + b; }, 0); }
+
+    it('uploads the views of one buffer once per axis, and the same bytes never again', function() {
+        var X = f32(1500, 21);
+        var Y = f32(1500, 22);
+        sc.update([opts(X, Y, 0, 500), opts(X, Y, 500, 1000)]);
+        expect(uploads).toEqual([4000, 4000]);
+
+        // new view objects of the same bytes, then the two groups in the other order
+        uploads = [];
+        sc.update([opts(X, Y, 0, 500), opts(X, Y, 500, 1000)]);
+        sc.update([opts(X, Y, 500, 1000), opts(X, Y, 0, 500)]);
+        sc.update([{color: 'blue'}, {size: 3}]);
+        expect(uploads).toEqual([]);
+
+        // a view of bytes not held: the segment is uploaded with them
+        sc.update([opts(X, Y, 500, 1000), opts(X, Y, 1000, 1500)]);
+        expect(uploads).toEqual([6000, 6000]);
+
+        // a new revision of the same arrays
+        uploads = [];
+        sc.update([opts(X, Y, 500, 1000, 2), opts(X, Y, 1000, 1500, 2)]);
+        expect(sum()).toBe(8000);
+    });
+
+    it('uploads by segment, never more than the segment size at once', function() {
+        createScatter.xySegment = 1024;
+        var X = f32(1000, 23);
+        var Y = f32(1000, 24);
+        sc.update([opts(X, Y, 0, 1000)]);
+        // 4,000 bytes per axis in cells of 1,024
+        expect(uploads.length).toBe(8);
+        expect(Math.max.apply(null, uploads)).toBe(1024);
+        expect(sum()).toBe(8000);
+
+        // a view inside the bytes held uploads nothing, and the cells it leaves are released
+        uploads = [];
+        sc.update([opts(X, Y, 100, 300)]);
+        sc.update([opts(X, Y, 0, 1000)]);
+        expect(sum()).toBe(2 * (1024 + 928));
+    });
+});

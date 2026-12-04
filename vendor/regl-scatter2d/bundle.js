@@ -123,6 +123,9 @@ function Scatter(regl, options) {
     groups: groups,
     markerCache: markerCache,
     markerTextures: markerTextures,
+    // AnnZarro: GPU buffers of {x, y} positions, one per ArrayBuffer, and the
+    // palette rows of groups coloured by index
+    xyPool: new Map(),
     palette: palette,
     paletteIds: paletteIds,
     paletteTexture: paletteTexture,
@@ -186,7 +189,7 @@ function Scatter(regl, options) {
         return prop.size.length ? {
           buffer: prop.sizeBuffer,
           stride: 2,
-          offset: 0
+          offset: 2 * (prop.at || 0)
         } : {
           constant: [Math.round(prop.size * 255 / _this.maxSize)]
         };
@@ -195,7 +198,7 @@ function Scatter(regl, options) {
         return prop.borderSize.length ? {
           buffer: prop.sizeBuffer,
           stride: 2,
-          offset: 1
+          offset: 1 + 2 * (prop.at || 0)
         } : {
           constant: [Math.round(prop.borderSize * 255 / _this.maxSize)]
         };
@@ -204,7 +207,7 @@ function Scatter(regl, options) {
         return prop.color.length ? {
           buffer: prop.colorBuffer,
           stride: _this.tooManyColors ? 8 : 4,
-          offset: 0
+          offset: (_this.tooManyColors ? 8 : 4) * (prop.at || 0)
         } : {
           constant: _this.tooManyColors ? palette.slice(prop.color * 4, prop.color * 4 + 4) : [prop.color]
         };
@@ -213,7 +216,7 @@ function Scatter(regl, options) {
         return prop.borderColor.length ? {
           buffer: prop.colorBuffer,
           stride: _this.tooManyColors ? 8 : 4,
-          offset: _this.tooManyColors ? 4 : 2
+          offset: (_this.tooManyColors ? 4 : 2) + (_this.tooManyColors ? 8 : 4) * (prop.at || 0)
         } : {
           constant: _this.tooManyColors ? palette.slice(prop.borderColor * 4, prop.borderColor * 4 + 4) : [prop.borderColor]
         };
@@ -221,7 +224,10 @@ function Scatter(regl, options) {
       isActive: function isActive(ctx, prop) {
         return prop.activation === true ? {
           constant: [1]
-        } : prop.activation ? prop.activation : {
+        } : prop.activation ? prop.at ? {
+          buffer: prop.activation,
+          offset: prop.at
+        } : prop.activation : {
           constant: [0]
         };
       }
@@ -375,6 +381,35 @@ Scatter.prototype.getMarkerDrawOptions = function (markerId, group, elements) {
     count = group.count;
   var regl = this.regl;
 
+  // AnnZarro: a group whose {x, y} positions lie in several GPU segments is
+  // drawn piece by piece, in point order (elements are split by piece)
+  if (!tree && group.pieces) {
+    var texture = this.markerTextures[markerId];
+    return group.pieces.map(function (piece) {
+      var over = {
+        markerTexture: texture,
+        activation: activation[markerId],
+        xAttr: piece.xAttr,
+        yAttr: piece.yAttr,
+        at: piece.at,
+        count: piece.count,
+        offset: 0
+      };
+      if (elements) {
+        var els = [];
+        for (var e = 0; e < elements.length; e++) {
+          var id = elements[e] - piece.at;
+          if (id >= 0 && id < piece.count) els.push(id);
+        }
+        over.elements = els;
+        over.count = els.length;
+      }
+      return extend({}, group, over);
+    }).filter(function (o) {
+      return o.count > 0;
+    });
+  }
+
   // direct points
   if (!tree) {
     // if elements array - draw unclustered points
@@ -457,6 +492,8 @@ Scatter.prototype.update = function () {
   // is uploaded again
   var moved = rematchGroups(groups, args);
   if (moved) groups = moved;
+  // AnnZarro: upload what the {x, y} positions of this update need
+  var hasXY = this.syncXY(groups, args);
   this.groups = groups = args.map(function (options, i) {
     var group = groups[i];
     if (options === undefined) return group;
@@ -577,41 +614,24 @@ Scatter.prototype.update = function () {
           positionFractBuffer = group.positionFractBuffer,
           selectionBuffer = group.selectionBuffer;
 
-        // separate buffers for x/y coordinates
-        if (_positions.x || _positions.y) {
-          if (_positions.x.length) {
-            group.xAttr = {
-              buffer: regl.buffer(_positions.x),
-              offset: 0,
-              stride: 4,
-              count: _positions.x.length
-            };
-          } else {
-            group.xAttr = {
-              buffer: _positions.x.buffer,
-              offset: _positions.x.offset * 4 || 0,
-              stride: (_positions.x.stride || 1) * 4,
-              count: _positions.x.count
-            };
+        // AnnZarro: x and y as given ({x, y, count, rev}, Float32Arrays): syncXY
+        // has uploaded them, and the draw reads them at their offsets
+        if (_positions.x && _positions.y) {
+          group.xy = _positions;
+          group.count = _positions.count == null ? Math.min(_positions.x.length, _positions.y.length) : _positions.count;
+          group.bounds = null;
+          group.tree = null;
+          if (group.fractSize) positionFractBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' });
+          group.fractSize = 0;
+          if (group.posSize) positionBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' });
+          group.posSize = 0;
+          if (!options.marker && !group.marker) {
+            delete group.marker;
+            options.marker = null;
           }
-          if (_positions.y.length) {
-            group.yAttr = {
-              buffer: regl.buffer(_positions.y),
-              offset: 0,
-              stride: 4,
-              count: _positions.y.length
-            };
-          } else {
-            group.yAttr = {
-              buffer: _positions.y.buffer,
-              offset: _positions.y.offset * 4 || 0,
-              stride: (_positions.y.stride || 1) * 4,
-              count: _positions.y.count
-            };
-          }
-          group.count = Math.max(group.xAttr.count, group.yAttr.count);
           return _positions;
         }
+        group.xy = group.xAttr = group.yAttr = group.pieces = null;
         // AnnZarro: typed positions are kept as given (no Float64 copy); a
         // Float32Array is uploaded as is, with no fract32 half
         var isF32 = _positions instanceof Float32Array;
@@ -657,6 +677,7 @@ Scatter.prototype.update = function () {
           data: float_data,
           usage: 'dynamic'
         });
+        group.posSize = count;
         // AnnZarro: the low half is uploaded only when some value is not a
         // float32 (it is exactly 0 for float32 data); otherwise the shader
         // reads a constant 0, which gives the same positions at any zoom
@@ -743,7 +764,8 @@ Scatter.prototype.update = function () {
         var bounds = group.bounds;
 
         // FIXME: why do we need this?
-        if (!bounds) return;
+        // AnnZarro: {x, y} positions have no bounds; they are drawn in the range given
+        if (!bounds && !(group.xy && _range)) return;
         if (!_range) _range = bounds;
         group.scale = [1 / (_range[2] - _range[0]), 1 / (_range[3] - _range[1])];
         group.translate = [-_range[0], -_range[1]];
@@ -836,6 +858,133 @@ Scatter.prototype.update = function () {
       });
     }
     return group;
+  });
+  if (hasXY) this.attachXY();
+};
+
+// AnnZarro: the {x, y} positions an update's options give, if any
+function xyOf(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null;
+  var p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points;
+  return p && p.x && p.y && ArrayBuffer.isView(p.x) && ArrayBuffer.isView(p.y) ? p : null;
+}
+function hasPositions(options) {
+  return options === null || (options && typeof options === 'object' && (Array.isArray(options) || ArrayBuffer.isView(options) ||
+    options.positions !== undefined || options.data !== undefined || options.points !== undefined));
+}
+// the same data: the same bytes of the same buffers at the same datarevision (not the same view objects)
+function sameXY(a, b) {
+  return !!a && !!b && a.count === b.count && a.rev === b.rev && a.x.buffer === b.x.buffer && a.x.byteOffset === b.x.byteOffset && a.y.buffer === b.y.buffer && a.y.byteOffset === b.y.byteOffset;
+}
+
+// AnnZarro: {x, y} positions live in GPU segments: each source ArrayBuffer is
+// cut on a fixed grid of XY_SEGMENT bytes, and a segment holds the bytes of
+// its cell that the views of an update reach. A segment is uploaded when a
+// view needs bytes it does not hold or the datarevision changed; views of
+// bytes it holds upload nothing, whatever view objects they are. A segment
+// no view reaches is destroyed. No upload is larger than XY_SEGMENT.
+var XY_SEGMENT = 1 << 26;
+Scatter.prototype.syncXY = function (groups, args) {
+  var pool = this.xyPool,
+    regl = this.regl,
+    S = reglScatter2d.xySegment;
+  var need = new Map(),
+    any = false,
+    rev,
+    i;
+  function want(view, count) {
+    var ab = view.buffer,
+      lo = view.byteOffset,
+      hi = lo + count * 4;
+    var cells = need.get(ab);
+    if (!cells) need.set(ab, cells = new Map());
+    for (var c = Math.floor(lo / S); c * S < hi; c++) {
+      var a = Math.max(lo, c * S),
+        b = Math.min(hi, (c + 1) * S);
+      var cell = cells.get(c);
+      if (!cell) cells.set(c, { lo: a, hi: b });else {
+        if (a < cell.lo) cell.lo = a;
+        if (b > cell.hi) cell.hi = b;
+      }
+    }
+  }
+  for (i = 0; i < args.length; i++) {
+    var held = groups[i] && groups[i].xy;
+    var p = xyOf(args[i]);
+    if (!p && held && !hasPositions(args[i])) p = held;
+    if (!p) continue;
+    any = true;
+    rev = p.rev;
+    var n = p.count == null ? Math.min(p.x.length, p.y.length) : p.count;
+    want(p.x, n);
+    want(p.y, n);
+  }
+  if (!any && !pool.size) return false;
+  pool.forEach(function (segs, ab) {
+    var cells = need.get(ab);
+    segs.forEach(function (seg, c) {
+      if (cells && cells.has(c)) return;
+      seg.buffer.destroy();
+      segs.delete(c);
+    });
+    if (!segs.size) pool.delete(ab);
+  });
+  need.forEach(function (cells, ab) {
+    var segs = pool.get(ab);
+    if (!segs) pool.set(ab, segs = new Map());
+    cells.forEach(function (cell, c) {
+      var seg = segs.get(c);
+      if (seg && seg.rev === rev && cell.lo >= seg.lo && cell.hi <= seg.hi) return;
+      var lo = seg && seg.rev === rev ? Math.min(seg.lo, cell.lo) : cell.lo,
+        hi = seg && seg.rev === rev ? Math.max(seg.hi, cell.hi) : cell.hi;
+      var data = new Float32Array(ab, lo, (hi - lo) / 4);
+      if (seg) seg.buffer({ data: data, usage: 'static', type: 'float' });else segs.set(c, seg = { buffer: regl.buffer({ data: data, usage: 'static', type: 'float' }) });
+      seg.lo = lo;
+      seg.hi = hi;
+      seg.rev = rev;
+    });
+  });
+  return true;
+};
+
+// AnnZarro: where each {x, y} group reads its positions: one piece per run
+// of points whose x and whose y each lie in one segment
+Scatter.prototype.attachXY = function () {
+  var pool = this.xyPool,
+    S = reglScatter2d.xySegment;
+  this.groups.forEach(function (group) {
+    var p = group && group.xy;
+    if (!p) return;
+    var sx = pool.get(p.x.buffer),
+      sy = pool.get(p.y.buffer),
+      bx = p.x.byteOffset,
+      by = p.y.byteOffset;
+    var pieces = [],
+      at = 0,
+      n = group.count;
+    while (at < n) {
+      var cx = Math.floor((bx + 4 * at) / S),
+        cy = Math.floor((by + 4 * at) / S);
+      var end = Math.min(n, ((cx + 1) * S - bx) / 4, ((cy + 1) * S - by) / 4);
+      var ex = sx.get(cx),
+        ey = sy.get(cy);
+      pieces.push({
+        at: at,
+        count: end - at,
+        xAttr: { buffer: ex.buffer, offset: bx + 4 * at - ex.lo, stride: 4 },
+        yAttr: { buffer: ey.buffer, offset: by + 4 * at - ey.lo, stride: 4 }
+      });
+      at = end;
+    }
+    if (pieces.length === 1) {
+      group.xAttr = pieces[0].xAttr;
+      group.yAttr = pieces[0].yAttr;
+      group.pieces = null;
+    } else {
+      group.xAttr = pieces.length ? pieces[0].xAttr : null;
+      group.yAttr = pieces.length ? pieces[0].yAttr : null;
+      group.pieces = pieces.length ? pieces : null;
+    }
   });
 };
 
@@ -964,7 +1113,7 @@ function destroyGroup(group) {
 function typedPositionsOf(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null;
   var p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points;
-  return p && ArrayBuffer.isView(p) ? p : null;
+  return p && (ArrayBuffer.isView(p) || p.x && ArrayBuffer.isView(p.x)) ? p : null;
 }
 
 // AnnZarro: the groups for an update in which a group's typed positions
@@ -982,7 +1131,7 @@ function rematchGroups(groups, args) {
     var p = typedPositionsOf(args[i]);
     if (!p) continue;
     for (j = 0; j < groups.length; j++) {
-      if (groups[j] && !used[j] && groups[j].positions === p) {
+      if (groups[j] && !used[j] && (groups[j].positions === p || sameXY(groups[j].xy, p))) {
         slot[i] = groups[j];
         used[j] = true;
         if (j !== i) moved = true;
@@ -1012,6 +1161,12 @@ Scatter.prototype.destroy = function () {
     destroyGroup(group);
   });
   this.groups.length = 0;
+  this.xyPool.forEach(function (segs) {
+    segs.forEach(function (seg) {
+      seg.buffer.destroy();
+    });
+  });
+  this.xyPool.clear();
   this.paletteTexture.destroy();
   this.markerTextures.forEach(function (txt) {
     return txt && txt.destroy && txt.destroy();
@@ -1040,4 +1195,6 @@ var reglScatter2d = function reglScatter2d(regl, options) {
   return render;
 };
 
+// AnnZarro: the segment size of {x, y} positions in bytes (a multiple of 4; tests lower it)
+reglScatter2d.xySegment = XY_SEGMENT;
 module.exports = reglScatter2d;
