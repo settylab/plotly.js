@@ -55204,6 +55204,12 @@
     "scatter3d": {
       "animatable": false,
       "attributes": {
+        "alwaysontop": {
+          "description": "If *true*, the markers of this trace are drawn last, on top of everything else in the scene, without depth testing, in trace order. Use it for a highlight that must never be hidden by other points. The markers stay pickable.",
+          "dflt": false,
+          "editType": "calc",
+          "valType": "boolean"
+        },
         "connectgaps": {
           "description": "Determines whether or not gaps (i.e. {nan} or missing values) in the provided data arrays are connected.",
           "dflt": false,
