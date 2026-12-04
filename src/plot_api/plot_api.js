@@ -2205,7 +2205,8 @@ function _relayout(gd, aobj) {
             // specifying arbitrary ranges for all axes in the group.
             // this way some ranges may expand beyond what's specified,
             // as they do at first draw, to satisfy the constraints.
-            flags.calc = true;
+            // The replot applies the constraints from the axes. A recalc uploads every regl trace again.
+            flags[constraintsNeedCalc(gd, group) ? 'calc' : 'plot'] = true;
             for (var groupAxId in group) {
                 if (!rangesAltered[groupAxId]) {
                     Axes.getFromId(gd, groupAxId)._constraintShrinkable = true;
@@ -2243,6 +2244,35 @@ function _relayout(gd, aobj) {
         redoit: redoit,
         eventData: eventData
     };
+}
+
+/**
+ * Decide if a relayout that alters the ranges of a constraint group needs a recalc.
+ *
+ * @param gd - the graph div
+ * @param group - the constraint group, keyed by axis id
+ * @returns false if every trace is a regl trace and every axis of the group has a fixed range, else true
+ */
+function constraintsNeedCalc(gd, group) {
+    const fullData = gd._fullData || [];
+    for (let i = 0; i < fullData.length; i++) {
+        if (!Registry.traceIs(fullData[i], 'regl')) return true;
+    }
+    for (const axId in group) {
+        const axIn = Axes.getFromId(gd, axId)?._input;
+        if (!axIn) return true;
+        const range = axIn.range;
+        const fixed =
+            axIn.autorange === false ||
+            (axIn.autorange === undefined &&
+                Array.isArray(range) &&
+                range.length === 2 &&
+                range[0] !== null &&
+                range[1] !== null);
+        // An autorange needs the extremes of a new calc
+        if (!fixed) return true;
+    }
+    return false;
 }
 
 /*
