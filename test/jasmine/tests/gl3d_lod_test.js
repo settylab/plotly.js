@@ -1,6 +1,7 @@
 const Plotly = require('../../../lib/index');
 const createGraphDiv = require('../assets/create_graph_div');
 const destroyGraphDiv = require('../assets/destroy_graph_div');
+const mouseEvent = require('../assets/mouse_event');
 
 // level of detail while the camera moves: scene.lod
 
@@ -279,6 +280,8 @@ describe('gl3d scene.lod', () => {
 
     it('@gl thins the discs while the camera moves, with no pick pass, and draws them all at rest', (done) => {
         let log;
+        let picks;
+        const pickDraws = () => glplot().pickStats.draws;
         plot(LOD)
             .then(() => {
                 return wait(800);
@@ -289,6 +292,10 @@ describe('gl3d scene.lod', () => {
                 expect(scene().getLOD().state).toBe('full');
                 expect(scene().getLOD().stride).toBe(8);
                 expect(scene().getLOD().total).toBe(1501);
+                // The pick pass is drawn only for a pointer query.
+                glplot().pickIdleDelay = 0;
+                mouseEvent('mousemove', 200, 150);
+                picks = pickDraws();
                 events.length = 0;
                 log = watch3d();
                 return moveCamera(1.7);
@@ -323,8 +330,10 @@ describe('gl3d scene.lod', () => {
             })
             .then(() => {
                 expect(scene().getLOD().state).toBe('preview');
-                // no pick pass in a preview: it would draw every disc with drawArrays
+                // no pick pass in a preview, also for a pointer query: it would draw every disc with drawArrays
+                mouseEvent('mousemove', 210, 150);
                 expect(log.arrays.length).toBe(0);
+                expect(pickDraws()).toBe(picks);
                 log.reset();
                 return when('full');
             })
@@ -339,12 +348,12 @@ describe('gl3d scene.lod', () => {
                         return e.state + ':' + e.reason;
                     })
                 ).toEqual(['preview:camera', 'full:settle']);
-                // the full frame draws the pick pass too: every disc once more
-                expect(
-                    log.arrays.filter((c) => {
-                        return c === 501;
-                    }).length
-                ).toBeGreaterThan(1);
+                // the full frame draws no pick pass, and the next pointer query draws one: every disc once more
+                expect(pickDraws()).toBe(picks);
+                const before = log.arrays.filter((c) => c === 501).length;
+                mouseEvent('mousemove', 220, 155);
+                expect(pickDraws()).toBe(picks + 1);
+                expect(log.arrays.filter((c) => c === 501).length).toBe(before + 1);
                 log.restore();
             })
             .then(done, done.fail);
