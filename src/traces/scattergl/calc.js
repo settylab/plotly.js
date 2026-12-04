@@ -16,6 +16,7 @@ var convert = require('./convert');
 var sceneUpdate = require('./scene_update');
 
 var BADNUM = require('../../constants/numerical').BADNUM;
+var FP_SAFE = require('../../constants/numerical').FP_SAFE;
 var TOO_MANY_POINTS = require('./constants').TOO_MANY_POINTS;
 
 module.exports = function calc(gd, trace) {
@@ -51,12 +52,12 @@ module.exports = function calc(gd, trace) {
     }
 
     // AnnZarro: Float32Array x and y of a markers-only trace on linear axes
-    // give Float32Array positions (8 B a point, uploaded as is: no fract32
-    // half), reused while the trace keeps the same x and y arrays
-    var typed = float32Positions(gd, trace, xa, ya, x, y, len);
-    var positions = typed;
+    // are given to regl-scatter2d as they are (`positions: {x, y}`): calc
+    // builds no positions, and views of one buffer share one GPU buffer
+    var xy = xyPositions(gd, trace, xa, ya, x, y, len);
+    var positions = xy;
     var _ids;
-    if(!typed) {
+    if(!xy) {
         // we need hi-precision for scatter2d,
         // regl-scatter2d uses NaNs for bad/missing values
         positions = new Array(len2);
@@ -67,18 +68,16 @@ module.exports = function calc(gd, trace) {
             // Pre-compute ids.
             _ids[i] = i;
         }
-    }
 
-    if(typed) {
-        // positions are on linear axes: nothing to convert
-    } else if(xa.type === 'log') {
-        for(i = 0; i < len2; i += 2) {
-            positions[i] = xa.c2l(positions[i]);
+        if(xa.type === 'log') {
+            for(i = 0; i < len2; i += 2) {
+                positions[i] = xa.c2l(positions[i]);
+            }
         }
-    }
-    if(ya.type === 'log') {
-        for(i = 1; i < len2; i += 2) {
-            positions[i] = ya.c2l(positions[i]);
+        if(ya.type === 'log') {
+            for(i = 1; i < len2; i += 2) {
+                positions[i] = ya.c2l(positions[i]);
+            }
         }
     }
 
@@ -86,9 +85,13 @@ module.exports = function calc(gd, trace) {
     // and it is also
     if(hasTooManyPoints && (xa.type !== 'log' && ya.type !== 'log')) {
         // FIXME: delegate this to webworker
-        stash.tree = cluster(positions);
-    } else if(typed) {
-        lazyIds(stash, len);
+        stash.tree = cluster(xy ? interleaved(x, y, len) : positions);
+    } else if(xy) {
+        lazyProp(stash, 'ids', function() {
+            var ids = new Uint32Array(len);
+            for(var k = 0; k < len; k++) ids[k] = k;
+            return ids;
+        });
     } else {
         stash.ids = _ids;
     }
@@ -108,7 +111,14 @@ module.exports = function calc(gd, trace) {
     } else if(opts.marker) {
         ppad = opts.marker.sizeAvg || Math.max(opts.marker.size, 3);
     }
-    calcAxisExpansion(gd, trace, xa, ya, x, y, ppad);
+    // AnnZarro: the extremes of {x, y} arrays are found once per array (and
+    // datarevision), not at every calc (a restyle or a reorder recalculates
+    // every trace)
+    if(xy && !Array.isArray(ppad)) {
+        calcAxisExpansion(gd, trace, xa, ya, extremesOf(x, len, xy.rev), extremesOf(y, len, xy.rev), ppad);
+    } else {
+        calcAxisExpansion(gd, trace, xa, ya, x, y, ppad);
+    }
     if(opts.errorX) expandForErrorBars(trace, xa, opts.errorX);
     if(opts.errorY) expandForErrorBars(trace, ya, opts.errorY);
 
@@ -137,56 +147,79 @@ module.exports = function calc(gd, trace) {
     stash.index = scene.count;
     stash.x = x;
     stash.y = y;
-    stash.positions = positions;
+    // AnnZarro: no calc positions for {x, y} traces (nothing reads them: fills and lines are not eligible)
+    if(!xy) stash.positions = positions;
     scene.count++;
 
     return [{x: false, y: false, t: stash, trace: trace}];
 };
 
-// AnnZarro: Float32 positions for a trace drawn as markers alone on linear
-// axes whose x and y are Float32Arrays (the values are float32 already, so
-// nothing is lost). They are cached on the x array: the same x and y arrays
-// (and datarevision) give the same positions object, so regl-scatter2d sees
-// positions it already has and uploads nothing (a moveTraces or a restyle).
-var positionCache = typeof WeakMap === 'function' ? new WeakMap() : null;
-
-function float32Positions(gd, trace, xa, ya, x, y, len) {
-    if(!(x instanceof Float32Array) || !(y instanceof Float32Array)) return null;
+// AnnZarro: a trace drawn as markers alone on linear axes whose x and y are
+// Float32Arrays needs no calc positions: regl-scatter2d uploads x and y
+// themselves. `rev` (layout.datarevision) says when the same arrays hold new
+// values.
+function xyPositions(gd, trace, xa, ya, x, y, len) {
+    if(!isFloat32(x) || !isFloat32(y)) return null;
     if(xa.type !== 'linear' || ya.type !== 'linear') return null;
     if(trace.xperiodalignment || trace.yperiodalignment) return null;
     if(trace.mode !== 'markers') return null;
     if(trace.fill && trace.fill !== 'none') return null;
     if((trace.error_x && trace.error_x.visible) || (trace.error_y && trace.error_y.visible)) return null;
     if(x.length < len || y.length < len) return null;
+    return {x: x, y: y, count: len, rev: gd.layout && gd.layout.datarevision};
+}
 
-    var rev = gd.layout && gd.layout.datarevision;
-    var hit = positionCache && positionCache.get(x);
-    if(hit && hit.y === y && hit.len === len && hit.rev === rev) return hit.positions;
+// AnnZarro: [min, max] of the first len values as findExtremes takes them
+// (finite values only), kept with the array
+var extremesCache = typeof WeakMap === 'function' ? new WeakMap() : null;
 
-    var positions = new Float32Array(len * 2);
+function extremesOf(v, len, rev) {
+    // keyed by the bytes (buffer, offset, length) and the datarevision, so
+    // new views of the same data are not scanned again
+    var byBuffer = extremesCache && extremesCache.get(v.buffer);
+    if(!byBuffer || byBuffer.rev !== rev) {
+        byBuffer = {rev: rev, ext: {}};
+        if(extremesCache) extremesCache.set(v.buffer, byBuffer);
+    }
+    var key = v.byteOffset + ':' + len;
+    var ext = byBuffer.ext[key];
+    if(ext) return ext;
+    var min = Infinity;
+    var max = -Infinity;
+    for(var i = 0; i < len; i++) {
+        var vi = v[i];
+        if(vi < min && vi > -FP_SAFE) min = vi;
+        if(vi > max && vi < FP_SAFE) max = vi;
+    }
+    ext = byBuffer.ext[key] = [min, max];
+    return ext;
+}
+
+// also an array of another window (instanceof fails there)
+function isFloat32(v) {
+    return Object.prototype.toString.call(v) === '[object Float32Array]';
+}
+
+function interleaved(x, y, len) {
+    var positions = new Float64Array(len * 2);
     for(var i = 0; i < len; i++) {
         positions[i * 2] = x[i];
         positions[i * 2 + 1] = y[i];
     }
-    if(positionCache) positionCache.set(x, {y: y, len: len, rev: rev, positions: positions});
     return positions;
 }
 
-// AnnZarro: point ids (0 to n-1) are made when something reads them (hover),
-// as a Uint32Array outside the JS heap; a graph without hover never does
-function lazyIds(stash, len) {
-    var ids;
-    Object.defineProperty(stash, 'ids', {
+// AnnZarro: a stash value made when something first reads it
+function lazyProp(stash, key, make) {
+    var v;
+    Object.defineProperty(stash, key, {
         configurable: true,
         enumerable: true,
         get: function() {
-            if(!ids) {
-                ids = new Uint32Array(len);
-                for(var i = 0; i < len; i++) ids[i] = i;
-            }
-            return ids;
+            if(v === undefined) v = make();
+            return v;
         },
-        set: function(v) { ids = v; }
+        set: function(nv) { v = nv; }
     });
 }
 

@@ -31,21 +31,44 @@ describe('scattergl typed positions', function() {
     function stash(i) { return gd.calcdata[i][0].t; }
     function groups() { return gd._fullLayout._plots.xy._scene.scatter2d.groups; }
 
-    it('builds Float32 positions for Float32 x and y of a markers-only trace, and lazy ids', function(done) {
+    function options(i) { return gd._fullLayout._plots.xy._scene.markerOptions[i]; }
+    // bytes of Float32 data sent to the GPU (bufferData and bufferSubData)
+    function countUploads() {
+        var uploads = [];
+        ['bufferData', 'bufferSubData'].forEach(function(name) {
+            var orig = WebGLRenderingContext.prototype[name];
+            spyOn(WebGLRenderingContext.prototype, name).and.callFake(function() {
+                var d = arguments[name === 'bufferData' ? 1 : 2];
+                if(d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
+                return orig.apply(this, arguments);
+            });
+        });
+        return uploads;
+    }
+    function pixels() {
+        var canvas = gd.querySelector('.gl-canvas-context');
+        var gl = canvas.getContext('webgl');
+        var px = new Uint8Array(canvas.width * canvas.height * 4);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
+    }
+
+    it('gives Float32 x and y of a markers-only trace to regl-scatter2d as they are: no calc positions, lazy ids', function(done) {
         var x = f32(1000, 1);
         var y = f32(1000, 2);
         Plotly.newPlot(gd, [trace(x, y)])
         .then(function() {
             var t = stash(0);
-            expect(t.positions instanceof Float32Array).toBe(true);
-            expect(t.positions.length).toBe(2000);
-            expect(t.positions[0]).toBe(x[0]);
-            expect(t.positions[1]).toBe(y[0]);
+            expect(t.positions).toBeUndefined();
+            expect(options(0).positions.x).toBe(x);
+            expect(options(0).positions.y).toBe(y);
+            expect(options(0).positions.count).toBe(1000);
             expect(t.ids instanceof Uint32Array).toBe(true);
             expect(t.ids[999]).toBe(999);
-            // the group holds the same array, with no fract32 half
-            expect(groups()[0].positions).toBe(t.positions);
-            expect(groups()[0].fractZero).toBe(true);
+            // the group reads x and y from GPU segments, with no fract32 half and no interleaved buffer
+            expect(groups()[0].xy.x).toBe(x);
+            expect(groups()[0].xAttr.stride).toBe(4);
+            expect(groups()[0].count).toBe(1000);
         })
         .then(done, done.fail);
     });
@@ -66,63 +89,125 @@ describe('scattergl typed positions', function() {
         .then(done, done.fail);
     });
 
-    it('reuses positions and GPU buffers across moveTraces and restyle', function(done) {
-        var a = [f32(500, 5), f32(500, 6)];
-        var b = [f32(500, 7), f32(500, 8)];
-        var posA, posB;
-        var uploads = [];
-        var bd = WebGLRenderingContext.prototype.bufferData;
-        spyOn(WebGLRenderingContext.prototype, 'bufferData').and.callFake(function(t, d) {
-            if(d && d.byteLength !== undefined) uploads.push(d.byteLength);
-            return bd.apply(this, arguments);
-        });
-        // the position buffers of these traces hold 500 points x 8 bytes
-        function positionUploads() {
-            return uploads.filter(function(n) { return n >= 4000; }).length;
+    it('uploads chunks of one buffer once per axis, and nothing on a reorder, a restyle or new views of the same data', function(done) {
+        var X = f32(1500, 5);
+        var Y = f32(1500, 6);
+        function chunks() {
+            return [0, 500, 1000].map(function(a) { return trace(X.subarray(a, a + 500), Y.subarray(a, a + 500)); });
         }
-        Plotly.newPlot(gd, [trace(a[0], a[1]), trace(b[0], b[1])])
+        var uploads = countUploads();
+        Plotly.newPlot(gd, chunks())
         .then(function() {
-            expect(positionUploads()).toBeGreaterThan(0);
-            posA = stash(0).positions;
-            posB = stash(1).positions;
-            uploads = [];
-            return Plotly.moveTraces(gd, [0], [1]);
+            // 1,500 points x 4 bytes, for x and for y
+            expect(uploads).toEqual([6000, 6000]);
+            uploads.length = 0;
+            return Plotly.moveTraces(gd, [0], [2]);
         })
         .then(function() {
-            expect(stash(1).positions).toBe(posA);
-            expect(stash(0).positions).toBe(posB);
-            expect(positionUploads()).toBe(0);
-            uploads = [];
             return Plotly.restyle(gd, {'marker.color': 'red'}, [1]);
         })
         .then(function() {
-            expect(stash(1).positions).toBe(posA);
-            expect(positionUploads()).toBe(0);
-            uploads = [];
-            // new data arrays: new positions, uploaded
+            return Plotly.restyle(gd, {visible: 'legendonly'}, [0]);
+        })
+        .then(function() {
+            return Plotly.restyle(gd, {visible: true}, [0]);
+        })
+        .then(function() {
+            // new view objects of the same bytes (as an app that builds its traces anew)
+            return Plotly.react(gd, chunks(), gd.layout);
+        })
+        .then(function() {
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(uploads).toEqual([]);
+            // new data: only its own bytes go up
             return Plotly.restyle(gd, {x: [f32(500, 9)]}, [1]);
         })
         .then(function() {
-            expect(stash(1).positions).not.toBe(posA);
-            expect(stash(1).positions[0]).toBe(gd.data[1].x[0]);
-            expect(positionUploads()).toBe(1);
+            expect(uploads).toEqual([2000]);
         })
         .then(done, done.fail);
     });
 
-    it('a new datarevision gives new positions for the same arrays', function(done) {
+    it('a new datarevision uploads the same arrays again', function(done) {
         var x = f32(100, 10);
         var y = f32(100, 11);
-        var pos;
+        var uploads = countUploads();
         Plotly.newPlot(gd, [trace(x, y)], {datarevision: 1})
         .then(function() {
-            pos = stash(0).positions;
+            uploads.length = 0;
             x[0] = 0.5;
+            // without a new datarevision the same bytes are the same data
+            return Plotly.react(gd, [trace(x.subarray(0), y)], {datarevision: 1});
+        })
+        .then(function() {
+            expect(uploads).toEqual([]);
             return Plotly.react(gd, [trace(x, y)], {datarevision: 2});
         })
         .then(function() {
-            expect(stash(0).positions).not.toBe(pos);
-            expect(stash(0).positions[0]).toBe(0.5);
+            expect(uploads).toEqual([400, 400]);
+            expect(groups()[0].xy.rev).toBe(2);
+        })
+        .then(done, done.fail);
+    });
+
+    it('draws a trace across segments in pieces with the same pixels, selection included', function(done) {
+        var createScatter = require('regl-scatter2d');
+        var segment = createScatter.xySegment;
+        var x = f32(3000, 12);
+        var y = f32(3000, 13);
+        var sel = [];
+        for(var i = 0; i < 3000; i += 7) sel.push(i);
+        var layout = {width: 400, height: 300, xaxis: {range: [0, 1]}, yaxis: {range: [0, 1]}};
+        var whole, wholeSel;
+        Plotly.newPlot(gd, [trace(x, y)], layout)
+        .then(function() {
+            expect(groups()[0].pieces).toBe(null);
+            whole = pixels();
+            return Plotly.restyle(gd, {selectedpoints: [sel]});
+        })
+        .then(function() {
+            wholeSel = pixels();
+            Plotly.purge(gd);
+            // 1,024 points per segment
+            createScatter.xySegment = 4096;
+            return Plotly.newPlot(gd, [trace(x, y)], layout);
+        })
+        .then(function() {
+            expect(groups()[0].pieces.length).toBe(3);
+            expect(pixels()).toEqual(whole);
+            return Plotly.restyle(gd, {selectedpoints: [sel]});
+        })
+        .then(function() {
+            expect(pixels()).toEqual(wholeSel);
+        })
+        .then(function() { createScatter.xySegment = segment; }, function(e) { createScatter.xySegment = segment; throw e; })
+        .then(done, done.fail);
+    });
+
+    it('autoranges as plain arrays do, and scans an array for its extremes once', function(done) {
+        var x = f32(2000, 14);
+        var y = f32(2000, 15);
+        x[3] = NaN;
+        var range;
+        Plotly.newPlot(gd, [trace(Array.from(x), Array.from(y))])
+        .then(function() {
+            range = [gd._fullLayout.xaxis.range.slice(), gd._fullLayout.yaxis.range.slice()];
+            return Plotly.react(gd, [trace(x, y)]);
+        })
+        .then(function() {
+            expect([gd._fullLayout.xaxis.range, gd._fullLayout.yaxis.range]).toEqual(range);
+            // a value changed in place is not seen until the datarevision says so
+            x[0] = 5;
+            return Plotly.restyle(gd, {'marker.color': 'red'});
+        })
+        .then(function() {
+            expect(gd._fullLayout.xaxis.range).toEqual(range[0]);
+            return Plotly.react(gd, [trace(x, y)], {datarevision: 1});
+        })
+        .then(function() {
+            expect(gd._fullLayout.xaxis.range[1]).toBeGreaterThan(5);
         })
         .then(done, done.fail);
     });
