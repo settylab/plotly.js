@@ -1,6 +1,7 @@
 'use strict';
 
 var Lib = require('../../lib');
+var clearGlCanvases = require('../../lib/clear_gl_canvases');
 
 // make sure scene exists on subplot, return it
 module.exports = function sceneUpdate(gd, subplot) {
@@ -24,7 +25,12 @@ module.exports = function sceneUpdate(gd, subplot) {
         textUnselectedOptions: [],
         // selection batches
         selectBatch: [],
-        unselectBatch: []
+        unselectBatch: [],
+        // AnnZarro: by scene index, sparse. hidden[i] true leaves the markers of trace i out of every
+        // draw; visibleCount[i] is the number of its points that are visible when some are hidden by
+        // other means (it only counts, for the level of detail). Both start empty after each calc.
+        hidden: [],
+        visibleCount: []
     };
 
     // regl- component stubs, initialized in dirty plot call
@@ -85,7 +91,7 @@ module.exports = function sceneUpdate(gd, subplot) {
                     if(scene.errorXOptions[i]) error2d.draw(i);
                     if(scene.errorYOptions[i]) error2d.draw(i + count);
                 }
-                if(scatter2d && scene.markerOptions[i]) {
+                if(scatter2d && scene.markerOptions[i] && !scene.hidden[i]) {
                     if(unselectBatch[i].length) {
                         var arg = Lib.repeat([], scene.count);
                         arg[i] = unselectBatch[i];
@@ -104,6 +110,15 @@ module.exports = function sceneUpdate(gd, subplot) {
             }
 
             scene.dirty = false;
+        };
+
+        // AnnZarro: hide or show the markers of traces in place, by scene index ({index: boolean}),
+        // and draw again: no calc and no upload, unlike a restyle of `visible`
+        scene.setHidden = function setHidden(map) {
+            for(var k in map) scene.hidden[k] = !!map[k];
+            clearGlCanvases(gd);
+            // required here: plot_api/subroutines requires the trace modules
+            require('../../plot_api/subroutines').redrawReglTraces(gd);
         };
 
         // remove scene resources
@@ -132,6 +147,8 @@ module.exports = function sceneUpdate(gd, subplot) {
 
             scene.selectBatch = null;
             scene.unselectBatch = null;
+            scene.hidden = null;
+            scene.visibleCount = null;
 
             // we can't just delete _scene, because `destroy` is called in the
             // middle of supplyDefaults, before relinkPrivateKeys which will put it back.

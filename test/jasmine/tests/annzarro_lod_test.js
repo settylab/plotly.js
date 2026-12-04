@@ -228,3 +228,61 @@ describe('regl-scatter2d level of detail draws', function() {
         .then(done, done.fail);
     });
 });
+
+describe('scattergl scene.hidden', function() {
+    var gd;
+
+    beforeEach(function() { gd = createGraphDiv(); });
+    afterEach(function() {
+        Plotly.purge(gd);
+        destroyGraphDiv();
+    });
+
+    function scene() { return gd._fullLayout._plots.xy._scene; }
+    function counts(log) { return log.arrays.map(function(a) { return a[2]; }); }
+
+    it('leaves hidden traces out of the draw, in place, until the next calc', function(done) {
+        var log;
+        var uploads = 0;
+        Plotly.newPlot(gd, [trace(1000, 1), trace(501, 3), trace(250, 5)])
+        .then(function() {
+            log = watch(gd);
+            var bd = log.gl.bufferData;
+            log.gl.bufferData = function(target) {
+                if(target === log.gl.ARRAY_BUFFER) uploads++;
+                return bd.apply(log.gl, arguments);
+            };
+            expect(scene().hidden).toEqual([]);
+            expect(scene().visibleCount).toEqual([]);
+
+            scene().setHidden({1: true});
+            expect(counts(log)).toEqual([1000, 250]);
+            expect(uploads).toBe(0);
+            expect(scene().hidden[1]).toBe(true);
+            expect(gd.calcdata.length).toBe(3);
+
+            // a pan draws the same two
+            log.reset();
+            return Plotly.relayout(gd, {'xaxis.range': [0, 0.5]});
+        })
+        .then(function() {
+            expect(counts(log)).toEqual([1000, 250]);
+
+            log.reset();
+            uploads = 0;
+            scene().setHidden({1: false, 2: true});
+            expect(counts(log)).toEqual([1000, 501]);
+            expect(uploads).toBe(0);
+
+            // a calc starts again with nothing hidden
+            log.reset();
+            return Plotly.restyle(gd, 'marker.size', 7);
+        })
+        .then(function() {
+            expect(scene().hidden).toEqual([]);
+            expect(counts(log)).toEqual([1000, 501, 250]);
+            log.restore();
+        })
+        .then(done, done.fail);
+    });
+});
