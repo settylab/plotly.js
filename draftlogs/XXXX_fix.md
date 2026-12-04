@@ -1,0 +1,1 @@
+- Fix `scatter3d` disc markers under `scene.oit: 'auto'`, which drew without the depth order [[#XXXX](https://github.com/plotly/plotly.js/pull/XXXX)]
