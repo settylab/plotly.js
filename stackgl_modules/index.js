@@ -21315,6 +21315,10 @@ function createScene(options) {
     }
     pickDirty = false
     renderPick()
+    // the pick pass draws at pixel ratio 1; objects read their own ratio when a query follows (mesh pick)
+    for(var i=0; i<objects.length; ++i) {
+      objects[i].pixelRatio = scene.pixelRatio
+    }
     if(scene.contextLost || pickEmpty) {
       return
     }
