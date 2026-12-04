@@ -1,0 +1,1 @@
+- Convert typed `x`, `y`, and `z` of a `scatter3d` trace with markers only to one `Float32Array`, scan the data one time for the bounds, and keep the positions on the GPU when a later plot call gives the same data [[#XXXX](https://github.com/plotly/plotly.js/pull/XXXX)]
