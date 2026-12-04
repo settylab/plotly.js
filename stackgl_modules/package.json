@@ -19,8 +19,8 @@
     "gl-error3d": "^1.0.17",
     "gl-line3d": "^1.2.2",
     "gl-mesh3d": "^2.3.2",
-    "gl-plot3d": "github:settylab/gl-plot3d#4666692d0e37bba36d76df8ef12ddfce1c7f9a70",
-    "gl-scatter3d": "github:settylab/gl-scatter3d#c557d17091c96b5c674a1c67d10db378f3ae54b3",
+    "gl-plot3d": "github:settylab/gl-plot3d#147b9928ba1863b4fdfe561bd295c1560c5b9fc0",
+    "gl-scatter3d": "github:settylab/gl-scatter3d#f27d7687ffcc347ae33a16342a8fb0a4d9ad767e",
     "gl-shader": "4.3.1",
     "gl-spikes3d": "^1.0.11",
     "gl-streamtube3d": "^1.4.2",
@@ -52,6 +52,7 @@
     "webpack-cli": "7.2.3"
   },
   "overrides": {
+    "gl-select-static": "github:settylab/gl-select-static#4375784bfd498a0de58a766f4518840df183a99d",
     "is-mobile": "^5.0.0",
     "to-px": "1.0.1"
   }
