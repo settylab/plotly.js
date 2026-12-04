@@ -212,6 +212,46 @@ describe('scattergl typed positions', function() {
         .then(done, done.fail);
     });
 
+    it('builds the hover tree of a big trace in calc only when there is hover, else on first read', function(done) {
+        var n = 150000;
+        var x = f32(n, 16);
+        var y = f32(n, 17);
+        function lazy(i) { return typeof Object.getOwnPropertyDescriptor(stash(i), 'tree').get === 'function'; }
+        function hoverAt() {
+            Plotly.Fx.hover(gd, {xval: x[777], yval: y[777]});
+            return gd._hoverdata && gd._hoverdata[0].pointNumber;
+        }
+        var found;
+        Plotly.newPlot(gd, [trace(x, y), trace(Array.from(x.subarray(0, 100000)), Array.from(y.subarray(0, 100000)))], {hovermode: 'closest'})
+        .then(function() {
+            // upstream: with hover, the tree is built in calc
+            expect(lazy(0)).toBe(false);
+            expect(lazy(1)).toBe(false);
+            expect(typeof stash(0).tree.range).toBe('function');
+            found = hoverAt();
+            expect(found).toBe(777);
+            return Plotly.react(gd, [trace(x, y, {hoverinfo: 'skip'}), trace(x, y)], {hovermode: 'closest'});
+        })
+        .then(function() {
+            expect(lazy(0)).toBe(true);
+            expect(lazy(1)).toBe(false);
+            Plotly.purge(gd);
+            return Plotly.newPlot(gd, [trace(x, y), trace(Array.from(x.subarray(0, 100000)), Array.from(y.subarray(0, 100000)))], {hovermode: false});
+        })
+        .then(function() {
+            expect(lazy(0)).toBe(true);
+            expect(lazy(1)).toBe(true);
+            // hover turned on in place (not a calc edit): the first hover builds the tree and finds the same point
+            return Plotly.relayout(gd, {hovermode: 'closest'});
+        })
+        .then(function() {
+            expect(lazy(0)).toBe(true);
+            expect(hoverAt()).toBe(found);
+            expect(typeof stash(0).tree.range).toBe('function');
+        })
+        .then(done, done.fail);
+    });
+
     it('keeps the fract32 half for doubles a float32 cannot hold', function(done) {
         Plotly.newPlot(gd, [trace([1000.0000001, 1000.0000002], [1, 2])])
         .then(function() {

@@ -85,7 +85,16 @@ module.exports = function calc(gd, trace) {
     // and it is also
     if(hasTooManyPoints && (xa.type !== 'log' && ya.type !== 'log')) {
         // FIXME: delegate this to webworker
-        stash.tree = cluster(xy ? interleaved(x, y, len) : positions);
+        // AnnZarro: the tree serves hover alone. A graph or trace without
+        // hover builds it when something first reads it (never, as a rule)
+        var makeTree = function() {
+            return cluster(xy ? interleaved(x, y, len) : positions);
+        };
+        if(fullLayout.hovermode === false || trace.hoverinfo === 'skip') {
+            lazyProp(stash, 'tree', makeTree);
+        } else {
+            stash.tree = makeTree();
+        }
     } else if(xy) {
         lazyProp(stash, 'ids', function() {
             var ids = new Uint32Array(len);
