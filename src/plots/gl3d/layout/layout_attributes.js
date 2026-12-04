@@ -144,8 +144,8 @@ module.exports = {
             '*glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default.',
             '*disc* draws each marker as one round point sprite. It needs far less memory and draws faster.',
             'The edge of a disc differs from the edge of a glyph by about one pixel.',
-            '*auto* draws discs where it can.',
-            'It draws glyphs for other symbols, for projections on the axes, and for markers that exceed the point size limit of the GPU.'
+            'A marker with another symbol, a projection on the axes, or a size above the point size limit of the GPU is drawn as a glyph.',
+            '*auto* is currently the same as *disc*.'
         ].join(' ')
     },
     dragmode: {
