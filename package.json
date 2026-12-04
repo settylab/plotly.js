@@ -118,7 +118,7 @@
     "probe-image-size": "^7.5.0",
     "regl-error2d": "^2.0.12",
     "regl-line2d": "^3.1.4",
-    "regl-scatter2d": "^3.4.0",
+    "regl-scatter2d": "github:settylab/regl-scatter2d#e2db766d5f8032210289a86a3bbef883e9f6ef10",
     "regl-splom": "^1.0.14",
     "strongly-connected-components": "^1.0.1",
     "svg-path-sdf": "^2.0.0",
