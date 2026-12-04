@@ -355,6 +355,22 @@ describe('Test Gl3d layout defaults', function() {
             expect(layoutOut.scene.oit).toBe('off', 'to off if invalid');
         });
 
+        it('should coerce markerrender', function() {
+            layoutIn = { scene: {} };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.markerrender).toBe('glyph', 'to glyph by default');
+
+            ['auto', 'disc', 'glyph'].forEach(function(v) {
+                layoutIn = { scene: { markerrender: v } };
+                supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+                expect(layoutOut.scene.markerrender).toBe(v, 'to user val if valid');
+            });
+
+            layoutIn = { scene: { markerrender: 'sphere' } };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.markerrender).toBe('glyph', 'to glyph if invalid');
+        });
+
         it('should add data-only scenes into layoutIn', function() {
             layoutIn = {};
             fullData = [{ type: 'scatter3d', scene: 'scene' }];
