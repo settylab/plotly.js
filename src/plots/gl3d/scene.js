@@ -302,12 +302,29 @@ proto.initializeGLPlot = function() {
     scene.oitMode = scene.fullSceneLayout.oit;
     scene.glplot.setOIT(scene.oitMode);
 
+    // A static scene gets no level of detail, because an image must show every point.
+    scene.glplot.onlod = (state) => {
+        const gd = scene.graphDiv;
+        if(gd?.emit) gd.emit('plotly_lod', { subplot: scene.id, ...state });
+    };
+    scene.glplot.lod = scene.staticMode ? null : scene.fullSceneLayout.lod;
+
     return true;
 };
 
 // order independent transparency status: {mode, tier, reason, format, mrt, nodes, passes, ...}
 proto.getOITStatus = function() {
     return this.glplot && this.glplot.getOITStatus ? this.glplot.getOITStatus() : null;
+};
+
+/**
+ * Get the level of detail of the scene.
+ *
+ * @returns `{state, stride, shown, total, settle}`. `state` is 'off', 'preview' or 'full'. `settle()` draws every point now.
+ */
+proto.getLOD = function() {
+    const { lodState, lodSettle } = this.glplot;
+    return { ...lodState, settle: lodSettle };
 };
 
 proto.render = function() {
@@ -660,6 +677,8 @@ proto.plot = function(sceneData, fullLayout, layout) {
     scene.setViewport(fullSceneLayout);
     scene.updateFx(fullSceneLayout.dragmode, fullSceneLayout.hovermode);
     scene.camera.enableWheel = scene.graphDiv._context._scrollZoom.gl3d;
+
+    scene.glplot.lod = scene.staticMode ? null : fullSceneLayout.lod;
 
     // Update scene background
     scene.glplot.setClearColor(str2RGBAarray(fullSceneLayout.bgcolor));

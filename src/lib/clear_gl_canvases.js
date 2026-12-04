@@ -11,6 +11,12 @@ module.exports = function clearGlCanvases(gd) {
     var fullLayout = gd._fullLayout;
 
     if(fullLayout._glcanvas && fullLayout._glcanvas.size()) {
+        // A scattergl scene with a level of detail can keep a copy of the full picture on screen.
+        for(const id in fullLayout._plots) {
+            const scene = fullLayout._plots[id]._scene;
+            if(scene?.lod?.beforeClear) scene.lod.beforeClear();
+        }
+
         fullLayout._glcanvas.each(function(d) {
             if(d.regl) d.regl.clear({color: true, depth: true});
         });

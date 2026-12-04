@@ -322,6 +322,26 @@ export interface SliderEndEvent {
 }
 
 // ---------------------------------------------------------------------------
+// Level of detail events
+// ---------------------------------------------------------------------------
+
+/** Payload for `plotly_lod`, emitted when the level of detail of a subplot changes. */
+export interface LodEvent {
+    /** The id of the cartesian subplot or of the gl3d scene, for example 'xy' or 'scene'. */
+    subplot: string;
+    /** 'preview': a part of the points is on screen. 'stale': the picture before an edit is on screen. */
+    state: 'off' | 'preview' | 'stale' | 'full';
+    /** The preview draws every `stride`-th point. 0 in state 'off'. */
+    stride: number;
+    /** The number of points on screen. */
+    shown: number;
+    /** The number of visible points. */
+    total: number;
+    /** The cause of the change. */
+    reason: 'plot' | 'range' | 'camera' | 'settle';
+}
+
+// ---------------------------------------------------------------------------
 // WebGL context events
 // ---------------------------------------------------------------------------
 
@@ -428,6 +448,8 @@ export interface PlotlyHTMLElement extends HTMLElement {
     on(event: 'plotly_relayout' | 'plotly_relayouting', callback: (event: PlotRelayoutEvent) => void): void;
     /** Subscribe to update events (`Plotly.update` calls). */
     on(event: 'plotly_update', callback: (event: PlotUpdateEvent) => void): void;
+    /** Subscribe to level of detail events (`layout.lod`, `scene.lod`). */
+    on(event: 'plotly_lod', callback: (event: LodEvent) => void): void;
     /** Subscribe to WebGL context loss events. */
     on(event: 'plotly_webglcontextlost', callback: (event: WebGLContextLostEvent) => void): void;
     /** Subscribe to annotation click events. */
@@ -523,6 +545,7 @@ export type PlotlyEventName =
     | 'plotly_legenddoubleclick'
     | 'plotly_legendtitleclick'
     | 'plotly_legendtitledoubleclick'
+    | 'plotly_lod'
     | 'plotly_react'
     | 'plotly_redraw'
     | 'plotly_relayout'
