@@ -186,7 +186,67 @@ function formatParam(paramIn, len, calculate, dflt, extraFn) {
     return paramOut;
 }
 
-function convertPlotlyOptions(scene, data) {
+// Typed x, y, and z of a trace with markers only, on linear axes, convert to
+// one Float32Array (x, y, z for each point) and not to one array for each point.
+function isFlat(data, sceneLayout, x, y, z, len) {
+    if (!Lib.isTypedArray(x) || !Lib.isTypedArray(y) || !Lib.isTypedArray(z)) return false;
+    if (sceneLayout.xaxis.type !== 'linear' || sceneLayout.yaxis.type !== 'linear' || sceneLayout.zaxis.type !== 'linear') {
+        return false;
+    }
+    if (data.mode !== 'markers' || data.surfaceaxis >= 0) return false;
+    if (['error_x', 'error_y', 'error_z'].some((e) => data[e]?.visible)) return false;
+    const p = data.projection;
+    if (p && (p.x?.show || p.y?.show || p.z?.show)) return false;
+    return y.length >= len && z.length >= len;
+}
+
+function flatPositions(data, scaleFactor, x, y, z, len) {
+    const [sx, sy, sz] = scaleFactor;
+    const out = new Float32Array(3 * len);
+    // The scene scanned these arrays for its bounds, and every point is finite.
+    // The scale is positive, so the bounds of the products are the products of the bounds.
+    const tb = data._typedBounds;
+    if (tb && tb.x === x && tb.y === y && tb.z === z && x.length === len && sx > 0 && sy > 0 && sz > 0) {
+        for (let i = 0, o = 0; i < len; i++, o += 3) {
+            out[o] = x[i] * sx;
+            out[o + 1] = y[i] * sy;
+            out[o + 2] = z[i] * sz;
+        }
+        out.bounds = [
+            [tb.lo[0] * sx, tb.lo[1] * sy, tb.lo[2] * sz],
+            [tb.hi[0] * sx, tb.hi[1] * sy, tb.hi[2] * sz]
+        ];
+        out.finite = true;
+        return out;
+    }
+    // Bounds of the finite points, from the same doubles as the conversion of one point at a time
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0, o = 0; i < len; i++, o += 3) {
+        const a = x[i] * sx;
+        const b = y[i] * sy;
+        const c = z[i] * sz;
+        out[o] = a;
+        out[o + 1] = b;
+        out[o + 2] = c;
+        if (a - a === 0 && b - b === 0 && c - c === 0) {
+            if (a < lo[0]) lo[0] = a;
+            if (a > hi[0]) hi[0] = a;
+            if (b < lo[1]) lo[1] = b;
+            if (b > hi[1]) hi[1] = b;
+            if (c < lo[2]) lo[2] = c;
+            if (c > hi[2]) hi[2] = c;
+        }
+    }
+    out.bounds = [lo, hi];
+    return out;
+}
+
+// The same range of the same buffer holds the same data, also in a new view object.
+const rangeOf = (a) => ({ buffer: a.buffer, offset: a.byteOffset, length: a.length });
+const sameRange = (r, a) => r.buffer === a.buffer && r.offset === a.byteOffset && r.length === a.length;
+
+function convertPlotlyOptions(scene, data, self, sendPositions) {
     var points = [];
     var sceneLayout = scene.fullSceneLayout;
     var scaleFactor = scene.dataScale;
@@ -206,18 +266,52 @@ function convertPlotlyOptions(scene, data) {
     var params, i;
     var text;
 
-    // Convert points
-    for (i = 0; i < len; i++) {
-        // sanitize numbers and apply transforms based on axes.type
-        xc = xaxis.d2l(x[i], 0, xcalendar) * scaleFactor[0];
-        yc = yaxis.d2l(y[i], 0, ycalendar) * scaleFactor[1];
-        zc = zaxis.d2l(z[i], 0, zcalendar) * scaleFactor[2];
+    // gl-scatter3d keeps the positions of the last update when the same data
+    // comes again at the same scale: the same buffer ranges and `layout.datarevision`.
+    const flat = isFlat(data, sceneLayout, x, y, z, len);
+    const skip = data.hoverinfo === 'skip';
+    const rev = scene.fullLayout.datarevision;
+    const key = self?._flatKey;
+    const kept =
+        flat &&
+        !sendPositions &&
+        !!key &&
+        !!self.scatterPlot?.flatState &&
+        key.n === len &&
+        key.rev === rev &&
+        key.skip === skip &&
+        key.scale.every((s, j) => s === scaleFactor[j]) &&
+        sameRange(key.x, x) &&
+        sameRange(key.y, y) &&
+        sameRange(key.z, z);
+    if (self && !kept) {
+        self._flatKey = flat
+            ? { x: rangeOf(x), y: rangeOf(y), z: rangeOf(z), n: len, rev, skip, scale: scaleFactor.slice() }
+            : null;
+    }
 
-        points[i] = [xc, yc, zc];
+    if (kept) {
+        // A trace with hover keeps the flat positions for the hover label
+        points = skip ? null : self.dataPoints;
+    } else if (flat) {
+        points = flatPositions(data, scaleFactor, x, y, z, len);
+    } else {
+        // Convert points
+        for (i = 0; i < len; i++) {
+            // sanitize numbers and apply transforms based on axes.type
+            xc = xaxis.d2l(x[i], 0, xcalendar) * scaleFactor[0];
+            yc = yaxis.d2l(y[i], 0, ycalendar) * scaleFactor[1];
+            zc = zaxis.d2l(z[i], 0, zcalendar) * scaleFactor[2];
+
+            points[i] = [xc, yc, zc];
+        }
     }
 
     // convert text
-    if (Array.isArray(data.text)) {
+    if (flat && !Lib.isArrayOrTypedArray(data.text)) {
+        // One text for all the points of a trace with markers only needs no array
+        text = data.text;
+    } else if (Array.isArray(data.text)) {
         text = data.text;
     } else if (Lib.isTypedArray(data.text)) {
         text = Array.from(data.text);
@@ -270,6 +364,8 @@ function convertPlotlyOptions(scene, data) {
     // Build object parameters
     params = {
         position: points,
+        positionsKept: kept,
+        skip: flat && skip,
         mode: data.mode,
         text: text
     };
@@ -369,7 +465,7 @@ proto.update = function (data) {
     this.data = data;
 
     // Run data conversion
-    var options = convertPlotlyOptions(this.scene, data);
+    var options = convertPlotlyOptions(this.scene, data, this);
 
     if ('mode' in options) {
         this.mode = options.mode;
@@ -382,8 +478,8 @@ proto.update = function (data) {
 
     this.color = arrayToColor(options.scatterColor) || arrayToColor(options.lineColor);
 
-    // Save data points
-    this.dataPoints = options.position;
+    // Save data points. A flat trace without hover keeps none.
+    if (!options.positionsKept) this.dataPoints = options.skip ? [] : options.position;
 
     lineOptions = {
         gl: this.scene.glplot.gl,
@@ -422,6 +518,8 @@ proto.update = function (data) {
         opacity: scatterOpacity,
         orthographic: true,
         markerRender: this.scene.fullSceneLayout.markerrender,
+        positionsKept: options.positionsKept,
+        pick: !options.skip,
         lineWidth: options.scatterLineWidth,
         lineColor: options.scatterLineColor,
         project: options.project,
@@ -430,8 +528,17 @@ proto.update = function (data) {
     };
 
     if (this.mode.indexOf('markers') !== -1) {
-        if (this.scatterPlot) this.scatterPlot.update(scatterOptions);
-        else {
+        if (this.scatterPlot) {
+            this.scatterPlot.update(scatterOptions);
+            if (this.scatterPlot.positionsMissing) {
+                // gl-scatter3d draws this update on another marker path, which needs the positions
+                options = convertPlotlyOptions(this.scene, data, this, true);
+                this.dataPoints = options.skip ? [] : options.position;
+                scatterOptions.position = options.position;
+                scatterOptions.positionsKept = false;
+                this.scatterPlot.update(scatterOptions);
+            }
+        } else {
             this.scatterPlot = createScatterPlot(scatterOptions);
             this.scatterPlot._trace = this;
             this.scatterPlot.highlightScale = 1;
