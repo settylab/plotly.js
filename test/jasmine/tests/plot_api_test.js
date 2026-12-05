@@ -754,6 +754,55 @@ describe('Test plot api', function () {
                 })
                 .then(done, done.fail);
         });
+
+        it('should trigger replot (but not recalc) on constrained axis range updates when every trace is regl', (done) => {
+            function regl(layout) {
+                return mock({
+                    data: [{type: 'scattergl', x: [1, 2, 3], y: [1, 2, 1]}],
+                    layout: layout
+                });
+            }
+            function fixed() {
+                return {xaxis: {range: [0, 4]}, yaxis: {range: [0, 3], scaleanchor: 'x'}};
+            }
+
+            gd = regl(fixed());
+            Plotly.relayout(gd, 'xaxis.range', [1, 3])
+            .then(() => {
+                expectReplot('range');
+
+                gd = regl(fixed());
+                return Plotly.relayout(gd, {'xaxis.range': [1, 3], 'yaxis.range': [0, 2]});
+            })
+            .then(() => {
+                expectReplot('both ranges');
+
+                gd = regl({xaxis: {}, yaxis: {range: [0, 3], scaleanchor: 'x'}});
+                return Plotly.relayout(gd, 'yaxis.range', [0, 2]);
+            })
+            .then(() => {
+                expect(gd.calcdata).toBeUndefined('an axis of the group autoranges');
+
+                gd = regl(fixed());
+                return Plotly.relayout(gd, 'xaxis.autorange', true);
+            })
+            .then(() => {
+                expect(gd.calcdata).toBeUndefined('autorange');
+
+                gd = mock({
+                    data: [
+                        {type: 'scattergl', x: [1, 2, 3], y: [1, 2, 1]},
+                        {x: [1, 2, 3], y: [2, 1, 2]}
+                    ],
+                    layout: fixed()
+                });
+                return Plotly.relayout(gd, 'xaxis.range', [1, 3]);
+            })
+            .then(() => {
+                expect(gd.calcdata).toBeUndefined('a trace that is not regl');
+            })
+            .then(done, done.fail);
+        });
     });
 
     describe('Plotly.restyle subroutines switchboard', function () {

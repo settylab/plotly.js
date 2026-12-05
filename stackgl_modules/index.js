@@ -18667,6 +18667,488 @@ function createCamera(element, options) {
 
 /***/ },
 
+/***/ 2971
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+
+// Order independent transparency for gl-plot3d: probe, render targets, composite shader and depth extent.
+// The render loop (scene.js) drives the passes; objects draw themselves through obj.drawOIT.
+
+var createGLShader = __webpack_require__(9405)
+var drawTriangle   = __webpack_require__(7169)
+
+// ---- Order independent transparency: per-pixel transmittance binning ----
+// D: anchor pass (nearest transparent depth) + optical-depth pass + colour pass + composite.
+// D2: the same without the anchor (global nodes over the depth extent of the transparent data).
+// Everything is additive (or MIN for the anchor), so draw order does not matter.
+var OIT_VARIANTS = {
+  'D8':    {K: 8,  anchored: true},
+  'D16':   {K: 16, anchored: true},
+  'D2-8':  {K: 8,  anchored: false},
+  'D2-16': {K: 16, anchored: false}
+}
+
+// TEST HOOKS ONLY. window.__plotlyOITTestHooks = {disableExt: ['WEBGL_draw_buffers', ...] (pretend these extensions
+// are missing), failAlloc: true (make the render target allocation fail), anchorF32: true (32 bit anchor instead of
+// 16 bit), noReuse: true (own colour and depth targets instead of sharing the accumBuffer's), timerLog: [] (record
+// per-pass EXT_disjoint_timer_query timers; costs nothing when unset)}. The object is read when a scene is created
+// and again on scene.setOIT() / scene.resetOIT(), never per frame. variant: 'D8' | 'D2-8' | 'D2-16' selects another
+// node count or the variant without the anchor pass (default 'D16'). Nothing here is a supported API.
+var OIT_HOOKS = {}
+
+function oitLoadHooks() {
+  OIT_HOOKS = (typeof window !== 'undefined' && window.__plotlyOITTestHooks) || {}
+}
+
+function oitDisabledExt() {
+  return OIT_HOOKS.disableExt || []
+}
+
+// getExtension that honours the test hook disableExt
+function oitExt(gl, name) {
+  if(oitDisabledExt().indexOf(name) >= 0) return null
+  return gl.getExtension(name)
+}
+
+var OIT_VERT = 'precision mediump float;\nattribute vec2 position;\nvoid main() {\n  gl_Position = vec4(position, 0, 1);\n}'
+
+function oitMakeTex(gl, w, h, type) {
+  var t = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, t)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, type, null)
+  return t
+}
+
+function oitProbeShader(gl, body, withMRT) {
+  var frag = (withMRT ? '#extension GL_EXT_draw_buffers : require\n' : '') +
+    'precision highp float;\nuniform float v;\nvoid main() {\n' + body + '\n}'
+  return createGLShader(gl, OIT_VERT, frag, null, [{name: 'position', type: 'vec2'}])
+}
+
+// reads the 2x2 float texture `tex` through a decoding pass into an RGBA8 target
+function oitReadTex(gl, decode, rgba8Fbo, tex, scale) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, rgba8Fbo)
+  gl.viewport(0, 0, 2, 2)
+  gl.disable(gl.BLEND)
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  decode.bind()
+  decode.uniforms.tex = 0
+  decode.uniforms.scale = scale
+  drawTriangle(gl)
+  var px = new Uint8Array(4)
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+  return px
+}
+
+function oitClose(px, want, tol) {
+  for(var i = 0; i < 4; ++i) {
+    if(Math.abs(px[i] - want[i]) > tol) return false
+  }
+  return true
+}
+
+// Functional 2x2 render-and-blend test of one float format. Returns what actually works.
+function oitTestFormat(gl, type, mm, db) {
+  var out = {complete: false, add: false, clear: false, minmax: false, mrt: false}
+  var tmp = []
+  var fbo = gl.createFramebuffer()
+  var fbo2 = gl.createFramebuffer()
+  var dfbo = gl.createFramebuffer()
+  var texA = oitMakeTex(gl, 2, 2, type)
+  var texB = oitMakeTex(gl, 2, 2, type)
+  var texD = oitMakeTex(gl, 2, 2, gl.UNSIGNED_BYTE)
+  var decode = null, draw = null, drawMRT = null
+  try {
+    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dfbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texD, 0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0)
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return out
+    out.complete = true
+
+    decode = createGLShader(gl, OIT_VERT,
+      'precision highp float;\nuniform sampler2D tex;\nuniform vec4 scale;\nvoid main() {\n  gl_FragColor = texture2D(tex, vec2(0.5)) * scale;\n}',
+      null, [{name: 'position', type: 'vec2'}])
+    draw = oitProbeShader(gl, 'gl_FragColor = vec4(v, 2.0 * v, v / 3.0, 1.0);')
+
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.CULL_FACE)
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(false)
+
+    // 1. additive blending keeps values above 1 and sums three draws
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.viewport(0, 0, 2, 2)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.enable(gl.BLEND)
+    gl.blendEquation(gl.FUNC_ADD)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    draw.bind()
+    draw.uniforms.v = 0.75
+    for(var i = 0; i < 3; ++i) drawTriangle(gl)
+    var px = oitReadTex(gl, decode, dfbo, texA, [0.25, 0.125, 0.5, 0.25])
+    out.add = oitClose(px, [143, 143, 96, 191], 4) && gl.getError() === gl.NO_ERROR
+
+    // 2. clear values above 1 are kept (the anchor is cleared to a large depth)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.viewport(0, 0, 2, 2)
+    gl.clearColor(5, 5, 5, 5)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    px = oitReadTex(gl, decode, dfbo, texA, [0.125, 0.125, 0.125, 0.125])
+    out.clear = oitClose(px, [159, 159, 159, 159], 4)
+
+    // 3. MIN blending (the anchor) on this format
+    if(mm) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+      gl.viewport(0, 0, 2, 2)
+      gl.enable(gl.BLEND)
+      gl.blendEquation(mm.MIN_EXT)
+      gl.blendFunc(gl.ONE, gl.ONE)
+      draw.bind()
+      draw.uniforms.v = 0.7
+      drawTriangle(gl)
+      draw.uniforms.v = 0.3
+      drawTriangle(gl)
+      draw.uniforms.v = 0.9
+      drawTriangle(gl)
+      gl.blendEquation(gl.FUNC_ADD)
+      px = oitReadTex(gl, decode, dfbo, texA, [1, 0.5, 1, 1])
+      out.minmax = oitClose(px, [77, 77, 26, 255], 4) && gl.getError() === gl.NO_ERROR
+    }
+
+    // 4. two colour attachments written by one draw (WEBGL_draw_buffers)
+    if(db && gl.getParameter(db.MAX_DRAW_BUFFERS_WEBGL) >= 2) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo2)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, db.COLOR_ATTACHMENT1_WEBGL, gl.TEXTURE_2D, texB, 0)
+      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+        drawMRT = oitProbeShader(gl, 'gl_FragData[0] = vec4(0.5);\n  gl_FragData[1] = vec4(0.25);', true)
+        db.drawBuffersWEBGL([db.COLOR_ATTACHMENT0_WEBGL, db.COLOR_ATTACHMENT1_WEBGL])
+        gl.viewport(0, 0, 2, 2)
+        gl.clearColor(0, 0, 0, 0)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+        gl.enable(gl.BLEND)
+        gl.blendFunc(gl.ONE, gl.ONE)
+        drawMRT.bind()
+        drawTriangle(gl)
+        drawTriangle(gl)
+        var pa = oitReadTex(gl, decode, dfbo, texA, [0.5, 0.5, 0.5, 0.5])
+        var pb = oitReadTex(gl, decode, dfbo, texB, [0.5, 0.5, 0.5, 0.5])
+        out.mrt = oitClose(pa, [128, 128, 128, 128], 4) && oitClose(pb, [64, 64, 64, 64], 4) &&
+          gl.getError() === gl.NO_ERROR
+      }
+    }
+  } catch(e) {
+    out.error = String(e && e.message || e)
+  } finally {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    gl.disable(gl.BLEND)
+    gl.blendEquation(gl.FUNC_ADD)
+    gl.deleteFramebuffer(fbo)
+    gl.deleteFramebuffer(fbo2)
+    gl.deleteFramebuffer(dfbo)
+    gl.deleteTexture(texA)
+    gl.deleteTexture(texB)
+    gl.deleteTexture(texD)
+    if(decode) decode.dispose()
+    if(draw) draw.dispose()
+    if(drawMRT) drawMRT.dispose()
+    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
+  }
+  return out
+}
+
+var oitProbeCache = []
+
+// Capability probe: functional, per context, cached. Never throws.
+function oitProbe(gl) {
+  var key = oitDisabledExt().join(',')
+  for(var i = oitProbeCache.length - 1; i >= 0; --i) {
+    var e = oitProbeCache[i]
+    if(e.gl.isContextLost()) oitProbeCache.splice(i, 1)
+    else if(e.gl === gl && e.key === key) return e.result
+  }
+  var res
+  try {
+    res = oitRunProbe(gl)
+  } catch(err) {
+    res = {ok: false, reason: 'probe-failed', error: String(err && err.message || err)}
+  }
+  oitProbeCache.push({gl: gl, key: key, result: res})
+  return res
+}
+
+function oitRunProbe(gl) {
+  var res = {ok: false, reason: null, accFmt: null, tauFmt: null, anchorOK: {}, mrtOK: false, maxDraw: 1, tests: {}}
+  if(typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
+    res.reason = 'webgl2-context'
+    return res
+  }
+  var hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
+  if(!hp || !hp.precision) {
+    res.reason = 'no-highp-fragment'
+    return res
+  }
+  if(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 6) {
+    res.reason = 'few-texture-units'
+    return res
+  }
+  var mm = oitExt(gl, 'EXT_blend_minmax')
+  var db = oitExt(gl, 'WEBGL_draw_buffers')
+  if(db) res.maxDraw = Math.min(gl.getParameter(db.MAX_DRAW_BUFFERS_WEBGL), gl.getParameter(db.MAX_COLOR_ATTACHMENTS_WEBGL))
+
+  var hTex = oitExt(gl, 'OES_texture_half_float')
+  var hCb = oitExt(gl, 'EXT_color_buffer_half_float')
+  var fTex = oitExt(gl, 'OES_texture_float')
+  var fCb = oitExt(gl, 'WEBGL_color_buffer_float')
+  oitExt(gl, 'EXT_float_blend')
+  var t16 = (hTex && hCb) ? oitTestFormat(gl, hTex.HALF_FLOAT_OES, mm, db) : null
+  var t32 = (fTex && fCb) ? oitTestFormat(gl, gl.FLOAT, mm, db) : null
+  res.tests = {f16: t16, f32: t32}
+  var ok16 = !!(t16 && t16.complete && t16.add)
+  var ok32 = !!(t32 && t32.complete && t32.add && t32.clear)
+  if(ok16) res.hType = hTex.HALF_FLOAT_OES
+  if(ok32) res.fType = gl.FLOAT
+  if(!ok16 && !ok32) {
+    res.reason = (!hTex || !hCb) && (!fTex || !fCb) ? 'no-float-target' :
+      ((t32 && t32.complete && !t32.add) || (t16 && t16.complete && !t16.add)) ? 'no-float-blend' : 'probe-failed'
+    return res
+  }
+  // accumulation (and anchor) in 32 bit floats when they blend, else 16 bit
+  res.accFmt = ok32 ? 'f32' : 'f16'
+  // optical depth is safe in 16 bit floats: use them whenever they work
+  res.tauFmt = ok16 ? 'f16' : 'f32'
+  res.anchorOK.f32 = !!(ok32 && mm && t32.minmax)
+  res.anchorOK.f16 = !!(ok16 && mm && t16.minmax && t16.clear)
+  res.mrtOK = !!(db && ((res.tauFmt === 'f16' ? t16 : t32).mrt))
+  res.ok = true
+  return res
+}
+
+// Optional per-pass GPU timers for measurements (test hook timerLog).
+function oitTimerEnd(gl) {
+  var log = OIT_HOOKS.timerLog
+  if(!log || !log._open) return
+  log._open.ext.endQueryEXT(log._open.ext.TIME_ELAPSED_EXT)
+  log.push(log._open)
+  log._open = null
+}
+
+function oitTimerBegin(gl, label) {
+  var log = OIT_HOOKS.timerLog
+  if(!log) return
+  var ext = gl.getExtension('EXT_disjoint_timer_query')
+  if(!ext) return
+  oitTimerEnd(gl)
+  var q = ext.createQueryEXT()
+  ext.beginQueryEXT(ext.TIME_ELAPSED_EXT, q)
+  log._open = {label: label, q: q, ext: ext}
+}
+
+function oitBytesPerPixel(fmt) {
+  return fmt === 'f32' ? 16 : 8
+}
+
+function oitFreeTargets(gl, T) {
+  if(!T) return
+  var i
+  if(T.anchorFbo) gl.deleteFramebuffer(T.anchorFbo)
+  if(T.anchorTex) gl.deleteTexture(T.anchorTex)
+  for(i = 0; i < T.tauFbo.length; ++i) gl.deleteFramebuffer(T.tauFbo[i])
+  for(i = 0; i < T.tauTex.length; ++i) gl.deleteTexture(T.tauTex[i])
+  gl.deleteFramebuffer(T.accFbo)
+  if(!T.accShared) gl.deleteTexture(T.accTex)
+  if(T.depthRB) gl.deleteRenderbuffer(T.depthRB)
+}
+
+// Allocates the render targets for one configuration; throws on failure.
+function oitAllocTargets(gl, caps, cfg, w, h, accum) {
+  var T = {accShared: false, w: w, h: h, reusedBytes: 0, anchorFbo: null, anchorTex: null, tauFbo: [], tauTex: [], accFbo: null, accTex: null, depthRB: null, bytes: 0}
+  var nT = cfg.K / 4
+  var db = cfg.db
+  var typeOf = function(f) { return f === 'f32' ? caps.fType : caps.hType }
+  try {
+    if(OIT_HOOKS.failAlloc) throw new Error('forced allocation failure (test hook)')
+    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
+    // memory diet: share the depth buffer (and the float colour buffer) of the legacy accumulation FBO,
+    // which exists at full size anyway. Its depth is 16 bit, as in today's pass (only used for occlusion).
+    var sharedDepth = !!(cfg.reuse && accum && (accum.depth || accum._depth_rb))
+    var sharedColour = !!(sharedDepth && accum._colorType === gl.FLOAT && cfg.accFmt === 'f32' && accum.color[0])
+    if(sharedDepth) accum.shape = [w, h]
+    var attachDepth
+    if(sharedDepth) {
+      attachDepth = function() {
+        if(accum.depth) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, accum.depth.handle, 0)
+        else gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, accum._depth_rb)
+      }
+      T.reusedBytes += w * h * 2 + (sharedColour ? w * h * 16 : 0)
+    } else {
+      T.depthRB = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, T.depthRB)
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, w, h)
+      attachDepth = function() {
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, T.depthRB)
+      }
+      T.bytes += w * h * 4
+    }
+    var check = function(what) {
+      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('incomplete ' + what)
+    }
+    if(cfg.anchored) {
+      T.anchorTex = oitMakeTex(gl, w, h, typeOf(cfg.anchorFmt))
+      T.anchorFbo = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.anchorTex, 0)
+      attachDepth()
+      check('anchor')
+      T.bytes += w * h * oitBytesPerPixel(cfg.anchorFmt)
+    }
+    for(var t = 0; t < nT; ++t) {
+      T.tauTex.push(oitMakeTex(gl, w, h, typeOf(cfg.tauFmt)))
+      T.bytes += w * h * oitBytesPerPixel(cfg.tauFmt)
+    }
+    if(cfg.mrt) {
+      var f = gl.createFramebuffer()
+      T.tauFbo.push(f)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f)
+      for(t = 0; t < nT; ++t) {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, db.COLOR_ATTACHMENT0_WEBGL + t, gl.TEXTURE_2D, T.tauTex[t], 0)
+      }
+      attachDepth()
+      check('tau (mrt)')
+    } else {
+      for(t = 0; t < nT; ++t) {
+        var f2 = gl.createFramebuffer()
+        T.tauFbo.push(f2)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f2)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.tauTex[t], 0)
+        attachDepth()
+        check('tau')
+      }
+    }
+    if(sharedColour) {
+      T.accTex = accum.color[0].handle
+      T.accShared = true
+    } else {
+      T.accTex = oitMakeTex(gl, w, h, typeOf(cfg.accFmt))
+      T.bytes += w * h * oitBytesPerPixel(cfg.accFmt)
+    }
+    T.accFbo = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.accTex, 0)
+    attachDepth()
+    check('accumulation')
+    if(sharedDepth) {
+      // the accumulation FBO may reallocate its attachments: re-attach when the handles change
+      var handles = function() { return [accum.depth ? accum.depth.handle : accum._depth_rb, accum.color[0].handle] }
+      var seen = handles()
+      T.resync = function() {
+        accum.shape = [w, h]
+        var now = handles()
+        if(now[0] === seen[0] && now[1] === seen[1]) return
+        seen = now
+        var fbos = T.tauFbo.concat([T.accFbo])
+        if(T.anchorFbo) fbos.push(T.anchorFbo)
+        for(var i = 0; i < fbos.length; ++i) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbos[i])
+          attachDepth()
+        }
+        if(sharedColour) {
+          T.accTex = now[1]
+          gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, now[1], 0)
+        }
+      }
+    }
+    if(gl.getError() !== gl.NO_ERROR) throw new Error('gl error while allocating')
+  } catch(e) {
+    oitFreeTargets(gl, T)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    throw e
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+  gl.bindTexture(gl.TEXTURE_2D, null)
+  return T
+}
+
+function oitCompositeSrc(K) {
+  var s = 'precision highp float;\nuniform sampler2D oitAcc;\nuniform vec2 oitInvSize;\n'
+  var i, nT = K / 4
+  for(i = 0; i < nT; ++i) s += 'uniform sampler2D oitTau' + i + ';\n'
+  s += 'void main() {\n  vec2 uv = gl_FragCoord.xy * oitInvSize;\n  float S = 0.0;\n'
+  for(i = 0; i < nT; ++i) {
+    s += '  vec4 t' + i + ' = texture2D(oitTau' + i + ', uv);\n  S += t' + i + '.x + t' + i + '.y + t' + i + '.z + t' + i + '.w;\n'
+  }
+  s += '  if(S <= 0.0) discard;\n  float A = 1.0 - exp(-S);\n  vec4 acc = texture2D(oitAcc, uv);\n'
+  s += '  gl_FragColor = vec4(acc.rgb / max(acc.a, 1e-30) * A, A);\n}\n'
+  return s
+}
+
+// Depth (distance along the view direction) range of the transparent data's bounding boxes.
+function oitDepthExtent(objs, cp, sceneBounds) {
+  var m = cp.model, v = cp.view
+  var mn = Infinity, mx = -Infinity
+  for(var i = 0; i < objs.length; ++i) {
+    var b = objs[i].bounds
+    if(!b) continue
+    var lo = [0, 0, 0], hi = [0, 0, 0]
+    var useScene = objs[i].projectHasAlpha
+    for(var j = 0; j < 3; ++j) {
+      lo[j] = useScene ? sceneBounds[0][j] : Math.max(b[0][j], sceneBounds[0][j])
+      hi[j] = useScene ? sceneBounds[1][j] : Math.min(b[1][j], sceneBounds[1][j])
+    }
+    if(lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2]) continue
+    for(var c = 0; c < 8; ++c) {
+      var x = (c & 1) ? hi[0] : lo[0]
+      var y = (c & 2) ? hi[1] : lo[1]
+      var z = (c & 4) ? hi[2] : lo[2]
+      var wx = m[0] * x + m[4] * y + m[8] * z + m[12]
+      var wy = m[1] * x + m[5] * y + m[9] * z + m[13]
+      var wz = m[2] * x + m[6] * y + m[10] * z + m[14]
+      var ww = m[3] * x + m[7] * y + m[11] * z + m[15]
+      var d = -(v[2] * wx + v[6] * wy + v[10] * wz + v[14] * ww)
+      if(d < mn) mn = d
+      if(d > mx) mx = d
+    }
+  }
+  if(!(mn <= mx)) { mn = 0; mx = 1 }
+  var range = Math.max(mx - mn, 1e-6)
+  return {min: mn, inv: 1 / range}
+}
+
+module.exports = {
+  OIT_VARIANTS: OIT_VARIANTS,
+  loadHooks: oitLoadHooks,
+  hooks: function() { return OIT_HOOKS },
+  ext: oitExt,
+  probe: oitProbe,
+  probeCache: oitProbeCache,
+  freeTargets: oitFreeTargets,
+  allocTargets: oitAllocTargets,
+  compositeSrc: oitCompositeSrc,
+  depthExtent: oitDepthExtent,
+  timerBegin: oitTimerBegin,
+  timerEnd: oitTimerEnd,
+  VERT: OIT_VERT,
+  createGLShader: createGLShader
+}
+
+
+/***/ },
+
 /***/ 799
 (module, __unused_webpack_exports, __webpack_require__) {
 
@@ -18700,6 +19182,7 @@ var mouseChange  = __webpack_require__(351)
 var perspective  = __webpack_require__(4772)
 var ortho        = __webpack_require__(4040)
 var createShader = __webpack_require__(799)
+var oit          = __webpack_require__(2971)
 var isMobile = __webpack_require__(2431)({ tablet: true, featureDetect: true })
 
 module.exports = {
@@ -18751,6 +19234,7 @@ function defaultBool(x) {
 }
 
 function createScene(options) {
+  oit.loadHooks()
   options = options || {}
   options.camera = options.camera || {}
 
@@ -18881,6 +19365,24 @@ function createScene(options) {
     mouseListener: null,
     _stopped: false,
 
+    // The pick pass. 'lazy': drawn when a pointer event queries it, or pickIdleDelay ms after the last
+    // frame that changed it (0: never ahead of the query). 'eager': drawn in every frame that changed it (upstream).
+    pickMode:      options.pickMode || 'lazy',
+    pickIdleDelay: options.pickIdleDelay === undefined ? 120 : options.pickIdleDelay,
+    // Query the pick buffers only when the main button goes down (hover is off): pointer moves draw nothing
+    pickOnPress:   false,
+    pickStats:     {draws: 0},
+
+    // Level of detail while the camera moves. lod = {minpoints, budget, maxstride, settle} (or null):
+    // with at least minpoints thinnable points in the scene (objects with lodPoints()), a frame in which
+    // the view changed draws every k-th point of every such object (k: the smallest power of two, at
+    // least 2 and at most maxstride, that brings them within budget) and no pick pass, and the first
+    // frame settle ms after the view last changed draws them all.
+    // lodState = {state: 'off', 'preview' or 'full', stride, shown, total}; onlod(state and reason) on a change.
+    lod:           options.lod || null,
+    lodState:      {state: 'off', stride: 0, shown: 0, total: 0},
+    onlod:         options.onlod || null,
+
     getAspectratio: function() {
       return {
         x: this.aspect[0],
@@ -18982,6 +19484,7 @@ function createScene(options) {
       }
       //Create new pick buffer
       var nbuffer = createSelect(gl, viewShape)
+      pickDrawn = false
       pickBufferIds[i] = numPick
       pickBuffers.push(nbuffer)
       pickBufferCount.push(pickCount)
@@ -19013,6 +19516,7 @@ function createScene(options) {
     pickBufferIds.push(-1)
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -19028,6 +19532,7 @@ function createScene(options) {
     pickBufferIds.pop()
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -19037,6 +19542,14 @@ function createScene(options) {
     }
 
     scene._stopped = true
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(pickWait) {
+      clearTimeout(pickWait)
+      pickWait = null
+    }
 
     window.removeEventListener('resize', resizeListener)
     canvas.removeEventListener('webglcontextlost', checkContextLoss)
@@ -19054,6 +19567,8 @@ function createScene(options) {
     }
 
     //Clean up buffers
+    oitRelease()
+    if(oitState.composite) oitState.composite.shader.dispose()
     accumBuffer.dispose()
     for(var i=0; i<pickBuffers.length; ++i) {
       pickBuffers[i].dispose()
@@ -19101,7 +19616,13 @@ function createScene(options) {
         }
         scene._mouseRotating = false
 
-        for(var i=0; i<numPick; ++i) {
+        //nothing is picked in a preview: the pick buffers are those of the last full frame
+        var pickNow = !lodOn && (!scene.pickOnPress || ((buttons & 1) && !(scene._prevButtons & 1)))
+        if(pickNow && scene.pickMode === 'lazy') {
+          ensurePick()
+        }
+
+        for(var i=0; i<numPick && pickNow && !pickEmpty && pickDrawn; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -19129,17 +19650,27 @@ function createScene(options) {
         }
       }
 
+      // A hover that changes nothing in the picture needs no frame: the axis spikes are off and the
+      // hovered cloud is not drawn larger (highlightScale 1, as plotly sets it). The render callback alone
+      // then gives the hover label and events, as it does from the frame.
+      var e = spikes.enabled
+      var still = !e[0] && !e[1] && !e[2] && !!scene.onrender && pickFrameSeen &&
+                  (!prevObj || prevObj.highlightScale === 1) &&
+                  (!selection.object || selection.object.highlightScale === 1)
       if(prevObj && prevObj !== selection.object) {
         if(prevObj.highlight) {
           prevObj.highlight(null)
         }
-        dirty = true
+        dirty = dirty || !still
       }
       if(selection.object) {
         if(selection.object.highlight) {
           selection.object.highlight(selection.data)
         }
-        dirty = true
+        dirty = dirty || !still
+      }
+      if(still && !dirty && (prevObj || selection.object)) {
+        scene.onrender()
       }
 
       change = change || (selection.object !== prevObj)
@@ -19170,11 +19701,88 @@ function createScene(options) {
 
   canvas.addEventListener('webglcontextlost', checkContextLoss)
 
+  var pickTimer = null
+  var pickFrameSeen = false
+  var pickEmpty = false
+  // False until a pick pass has drawn every pick buffer. A new buffer holds memory from the pool, not a picture,
+  // so no query reads the buffers before that.
+  var pickDrawn = false
+  // The pick pass of a frame was read back 1 ms after the frame, so a pointer event right after a frame saw the
+  // picture of the frame before. A pass on demand waits as long: pickWait is set for 1 ms after a frame that changed it.
+  var pickWait = null
+  // True from a change of the objects (add, remove) to the next frame. Only that frame starts the wait: after a frame
+  // that moves the camera, the pass on demand answers at once, where the frame pass gave the picture of the frame before.
+  var pickNew = true
+
+  // True if some object that is drawn into a pick buffer can be picked
+  function anyPickable() {
+    for(var i=0; i<objects.length; ++i) {
+      if(pickBufferIds[i] >= 0 && objects[i].drawPick && !objects[i].noPick) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // Draw the pick buffers and read them back now, if they are out of date.
+  // Not while a change waits for its frame (an object added, removed or updated, a new size): a pass on demand
+  // shows what the last frame drew, as the pass in the frame did. That frame starts the idle timer again.
+  function ensurePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!pickDirty || !pickFrameSeen || dirty || pickWait || lodOn || scene._stopped || scene.contextLost) {
+      return
+    }
+    pickDirty = false
+    renderPick()
+    // the pick pass draws at pixel ratio 1; objects read their own ratio when a query follows (mesh pick)
+    for(var i=0; i<objects.length; ++i) {
+      objects[i].pixelRatio = scene.pixelRatio
+    }
+    if(scene.contextLost || pickEmpty) {
+      return
+    }
+    for(var j=0; j<pickBuffers.length; ++j) {
+      pickBuffers[j].sync()
+    }
+  }
+  scene.ensurePick = ensurePick
+
+  // The pick pass ahead of the first query, once the scene is at rest
+  function schedulePick() {
+    if(pickTimer) {
+      clearTimeout(pickTimer)
+      pickTimer = null
+    }
+    if(!(scene.pickIdleDelay > 0) || scene.pickOnPress) {
+      return
+    }
+    pickTimer = setTimeout(function() {
+      pickTimer = null
+      if(scene._prevButtons) {
+        // nothing is queried while a button is held: look again later
+        schedulePick()
+      } else {
+        ensurePick()
+      }
+    }, scene.pickIdleDelay)
+  }
+
   //Render the scene for mouse picking
   function renderPick() {
     if(checkContextLoss()) {
       return
     }
+
+    // Nothing can be picked (every trace has hoverinfo 'skip'): no pass, and no query reads the buffers
+    pickEmpty = !anyPickable()
+    if(pickEmpty) {
+      return
+    }
+
+    scene.pickStats.draws++
 
     gl.colorMask(true, true, true, true)
     gl.depthMask(true)
@@ -19200,6 +19808,7 @@ function createScene(options) {
       }
       buf.end()
     }
+    pickDrawn = true
   }
 
   var nBounds = [
@@ -19207,6 +19816,370 @@ function createScene(options) {
     [-Infinity,-Infinity,-Infinity]]
 
   var prevBounds = [nBounds[0].slice(), nBounds[1].slice()]
+
+  // ---- order independent transparency: state, status and rendering (see oitProbe and friends above) ----
+  var oitState = {
+    mode: 'off',       // requested: 'off' | 'auto'
+    cfg: null,         // chosen configuration, or null (legacy)
+    reason: null,
+    targets: null,
+    composite: null,
+    statusKey: ''
+  }
+
+  var OIT_NONE = {mode: 'none', variant: null, tier: 4, reason: 'no-transparent', format: null, mrt: false, nodes: 0, passes: 1, mixed: false, targetBytes: 0}
+  scene.oit = OIT_NONE
+  scene.onoitstatus = null
+
+  scene.getOITStatus = function() {
+    return scene.oit
+  }
+
+  function oitSetStatus(st) {
+    var key = JSON.stringify(st)
+    scene.oit = st
+    if(key !== oitState.statusKey) {
+      oitState.statusKey = key
+      if(typeof scene.onoitstatus === 'function') {
+        try { scene.onoitstatus(st) } catch(e) { /* a listener must not break rendering */ }
+      }
+    }
+  }
+
+  function oitRelease() {
+    if(oitState.targets) {
+      if(!scene.contextLost) oit.freeTargets(gl, oitState.targets)
+      oitState.targets = null
+    }
+  }
+
+  // mode: 'off' | 'auto'
+  scene.setOIT = function(mode) {
+    oit.loadHooks()
+    oitRelease()
+    oitState.cfg = null
+    oitState.reason = null
+    oitState.mode = mode || 'off'
+    oitState.failedSize = null
+    dirty = true
+  }
+
+  // forget the cached probe and configuration (used after changing the test hooks)
+  scene.resetOIT = function() {
+    oit.loadHooks()
+    oitRelease()
+    for(var i = oit.probeCache.length - 1; i >= 0; --i) {
+      if(oit.probeCache[i].gl === gl) oit.probeCache.splice(i, 1)
+    }
+    oitState.cfg = null
+    oitState.failedSize = null
+    dirty = true
+  }
+
+  // Decide the configuration for the requested mode and the probed capabilities.
+  function oitConfigure() {
+    var caps = oit.probe(gl)
+    if(!caps.ok) return {cfg: null, reason: caps.reason}
+    var name = oit.hooks().variant || 'D16'
+    var v = oit.OIT_VARIANTS[name] || oit.OIT_VARIANTS.D16
+    var cfg = {variant: name, K: v.K, anchored: v.anchored, accFmt: caps.accFmt, tauFmt: caps.tauFmt, caps: caps, notes: []}
+    cfg.mm = oit.ext(gl, 'EXT_blend_minmax')
+    cfg.db = oit.ext(gl, 'WEBGL_draw_buffers')
+    // anchor in 16 bit floats unless asked otherwise (memory); test hook anchorF32
+    cfg.anchorFmt = oit.hooks().anchorF32 ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
+    cfg.reuse = !oit.hooks().noReuse
+    if(cfg.anchored && !caps.anchorOK[cfg.anchorFmt]) {
+      cfg.anchored = false
+      cfg.notes.push('no-minmax-anchor')
+      cfg.variant = 'D2-' + cfg.K
+    }
+    cfg.mrt = !!(caps.mrtOK && cfg.db && caps.maxDraw >= cfg.K / 4)
+    cfg.tier = !cfg.mrt ? 3 : (cfg.accFmt === 'f32' ? 1 : 2)
+    var nT = cfg.K / 4
+    cfg.passes = (cfg.anchored ? 1 : 0) + (cfg.mrt ? 1 : nT) + 1
+    return {cfg: cfg, reason: cfg.notes.length ? cfg.notes.join(',') : null}
+  }
+
+  var OIT_LEGACY = function(reason, mixed) {
+    return {mode: 'legacy', variant: null, tier: 4, reason: reason, format: null, mrt: false, nodes: 0, passes: 1, mixed: !!mixed, targetBytes: 0}
+  }
+
+  // Returns true if this frame's transparent OIT objects should use the OIT passes.
+  function oitPrepare(width, height) {
+    if(oitState.mode === 'off') {
+      oitSetStatus(OIT_LEGACY('off'))
+      return false
+    }
+    if(!oitState.cfg && !oitState.reason) {
+      var c = oitConfigure()
+      oitState.cfg = c.cfg
+      oitState.reason = c.reason
+      // the probe leaves GL state behind; put the opaque pass state back
+      oitRestoreState(width, height)
+    }
+    var cfg = oitState.cfg
+    if(!cfg) {
+      oitSetStatus(OIT_LEGACY(oitState.reason))
+      return false
+    }
+    var T = oitState.targets
+    var sizeKey = width + 'x' + height
+    if(!T && oitState.failedSize === sizeKey) {
+      oitSetStatus(OIT_LEGACY('alloc-failed'))
+      return false
+    }
+    if(!T || T.w !== width || T.h !== height) {
+      oitRelease()
+      try {
+        oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
+      } catch(e) {
+        // no MRT, then give up for this size
+        if(cfg.mrt) {
+          cfg.mrt = false
+          cfg.tier = 3
+          cfg.passes = (cfg.anchored ? 1 : 0) + cfg.K / 4 + 1
+          cfg.notes.push('mrt-alloc-failed')
+          try {
+            oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
+          } catch(e2) {
+            oitState.targets = null
+          }
+        }
+        if(!oitState.targets) {
+          oitRestoreState(width, height)
+          oitState.failedSize = sizeKey
+          oitSetStatus(OIT_LEGACY('alloc-failed'))
+          return false
+        }
+      }
+      oitRestoreState(width, height)
+      if(cfg.accFmt && !cfg.formatStr) {
+        cfg.formatStr = 'acc=' + cfg.accFmt + ',tau=' + cfg.tauFmt + (cfg.anchored ? ',anchor=' + cfg.anchorFmt : '') + (cfg.reuse ? ',shared=accumBuffer' : '')
+      }
+    }
+    oitSetStatus({
+      mode: cfg.anchored ? 'D' : 'D2',
+      variant: cfg.variant,
+      tier: cfg.tier,
+      reason: cfg.notes.length ? cfg.notes.join(',') : null,
+      format: cfg.formatStr,
+      mrt: cfg.mrt,
+      nodes: cfg.K,
+      passes: cfg.passes,
+      mixed: !!oitState.mixed,
+      targetBytes: oitState.targets.bytes,
+      reusedBytes: oitState.targets.reusedBytes
+    })
+    return true
+  }
+
+  function oitRestoreState(width, height) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, width, height)
+    gl.disable(gl.BLEND)
+    gl.blendEquation(gl.FUNC_ADD)
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(true)
+    gl.enable(gl.DEPTH_TEST)
+    gl.depthFunc(gl.LEQUAL)
+    gl.disable(gl.CULL_FACE)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+  }
+
+  function oitDrawObjs(objs, ctx) {
+    for(var i = 0; i < objs.length; ++i) {
+      objs[i].drawOIT(cameraParams, ctx)
+    }
+  }
+
+  function renderOIT(objs, width, height) {
+    var cfg = oitState.cfg
+    var T = oitState.targets
+    var db = cfg.db
+    var nT = cfg.K / 4
+    var t
+    var ext = oit.depthExtent(objs, cameraParams, scene.bounds)
+    var ctx = {
+      pass: 0, K: cfg.K, anchored: cfg.anchored, mrt: cfg.mrt, group: 0,
+      map: [ext.min, ext.inv], invSize: [1 / width, 1 / height],
+      anchorUnit: 0, tauUnit: 1
+    }
+    var depthFbo = cfg.anchored ? T.anchorFbo : T.tauFbo[0]
+    if(T.resync) T.resync()
+
+    gl.viewport(0, 0, width, height)
+
+    oit.timerBegin(gl, 'depth')
+    //1. depth of the opaque objects (as the legacy pre-pass does), into the shared depth buffer
+    gl.bindFramebuffer(gl.FRAMEBUFFER, depthFbo)
+    gl.enable(gl.DEPTH_TEST)
+    gl.disable(gl.BLEND)
+    gl.colorMask(false, false, false, false)
+    gl.depthMask(true)
+    gl.depthFunc(gl.LESS)
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    if(axes.enable && axes.isTransparent()) {
+      axes.drawTransparent(cameraParams)
+    }
+    for(var i = 0; i < numObjsNow(); ++i) {
+      var o = objects[i]
+      if(o.isOpaque && o.isOpaque() && !o.alwaysOnTop) o.draw(cameraParams)
+    }
+
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(false)
+    gl.enable(gl.BLEND)
+
+    //2. anchor: nearest transparent depth per pixel (MIN blending)
+    oit.timerBegin(gl, 'anchor')
+    if(cfg.anchored) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
+      gl.clearColor(1000, 1000, 1000, 1000)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      gl.blendEquation(cfg.mm.MIN_EXT)
+      gl.blendFunc(gl.ONE, gl.ONE)
+      ctx.pass = 0
+      oitDrawObjs(objs, ctx)
+      gl.blendEquation(gl.FUNC_ADD)
+    }
+
+    //3. optical depth tau = -ln(1-alpha), tent-splatted into K nodes
+    oit.timerBegin(gl, 'tau')
+    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.clearColor(0, 0, 0, 0)
+    if(cfg.anchored) {
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, T.anchorTex)
+    }
+    ctx.pass = 1
+    if(cfg.mrt) {
+      var list = []
+      for(t = 0; t < nT; ++t) list.push(db.COLOR_ATTACHMENT0_WEBGL + t)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[0])
+      db.drawBuffersWEBGL(list)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      oitDrawObjs(objs, ctx)
+    } else {
+      for(t = 0; t < nT; ++t) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[t])
+        gl.clear(gl.COLOR_BUFFER_BIT)
+        ctx.group = t
+        oitDrawObjs(objs, ctx)
+      }
+      ctx.group = 0
+    }
+
+    //4. colour weighted by the transmittance in front of each fragment, accumulated
+    oit.timerBegin(gl, 'colour')
+    for(t = 0; t < nT; ++t) {
+      gl.activeTexture(gl.TEXTURE1 + t)
+      gl.bindTexture(gl.TEXTURE_2D, T.tauTex[t])
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    ctx.pass = 2
+    oitDrawObjs(objs, ctx)
+
+    //5. composite over the screen: normalise, apply the exact coverage 1 - exp(-sum tau)
+    oit.timerBegin(gl, 'composite')
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.disable(gl.DEPTH_TEST)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    if(!oitState.composite || oitState.composite.K !== cfg.K) {
+      if(oitState.composite) oitState.composite.shader.dispose()
+      oitState.composite = {
+        K: cfg.K,
+        shader: oit.createGLShader(gl, oit.VERT, oit.compositeSrc(cfg.K), null, [{name: 'position', type: 'vec2'}])
+      }
+    }
+    var cs = oitState.composite.shader
+    cs.bind()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, T.accTex)
+    cs.uniforms.oitAcc = 0
+    cs.uniforms.oitInvSize = ctx.invSize
+    for(t = 0; t < nT; ++t) cs.uniforms['oitTau' + t] = 1 + t
+    drawTriangle(gl)
+
+    for(t = nT; t >= 0; --t) {
+      gl.activeTexture(gl.TEXTURE0 + t)
+      gl.bindTexture(gl.TEXTURE_2D, null)
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.disable(gl.BLEND)
+    oit.timerEnd(gl)
+  }
+
+  function numObjsNow() {
+    return objects.length
+  }
+
+  // Level of detail while the camera moves (scene.lod)
+  var lodMoved = 0      // when the camera last moved in a preview, ms
+  var lodOn = false     // the frames are previews
+  var lodView = new Float64Array(16)   // the view matrix of the last frame
+  var lodForce = false  // lodSettle: this frame draws every disc
+
+  function lodFrame(cameraMoved) {
+    var o = scene.lod
+    var n = 0
+    var k = 0
+    var i
+    // the camera can report a move after it has reached its place: only a view that changed is a move here.
+    // (After a plot the camera glides to its place for about 0.4 s: those frames are previews too.)
+    var view = scene.camera.matrix
+    var moved = false
+    for(i=0; i<16; ++i) {
+      if(lodView[i] !== view[i]) {
+        moved = true
+        lodView[i] = view[i]
+      }
+    }
+    cameraMoved = cameraMoved && moved
+    if(o && o.minpoints > 0) {
+      for(i=0; i<objects.length; ++i) {
+        if(objects[i].lodPoints) n += objects[i].lodPoints()
+      }
+      if(n >= o.minpoints) {
+        k = 2
+        while(k < o.maxstride && n / k > o.budget) k *= 2
+      }
+    }
+    var now = Date.now()
+    if(k && cameraMoved) lodMoved = now
+    var preview = k > 0 && !lodForce && lodMoved > 0 && now - lodMoved < o.settle
+    lodForce = false
+    if(!preview) lodMoved = 0
+    var toggled = preview !== lodOn
+    lodOn = preview
+    // the frame that draws every disc again
+    if(toggled && !preview) dirty = true
+    if(preview || toggled) {
+      for(i=0; i<objects.length; ++i) {
+        if(objects[i].lodPoints) objects[i].lodStride = preview ? k : 0
+      }
+    }
+    var st = scene.lodState
+    var state = preview ? 'preview' : k ? 'full' : 'off'
+    if(st.state !== state || st.stride !== k || st.total !== n) {
+      st.state = state
+      st.stride = k
+      st.total = n
+      st.shown = preview ? Math.round(n / k) : n
+      if(scene.onlod) {
+        scene.onlod({state: state, stride: k, shown: st.shown, total: n, reason: preview ? 'camera' : 'settle'})
+      }
+    }
+  }
+
+  // every disc now, without waiting for the camera to rest
+  scene.lodSettle = function() {
+    if(lodOn) {
+      lodForce = true
+      scene.redraw()
+    }
+  }
 
   function redraw() {
     if(checkContextLoss()) {
@@ -19220,6 +20193,7 @@ function createScene(options) {
     cameraParams.view = scene.camera.matrix
     dirty     = dirty || cameraMoved
     pickDirty = pickDirty || cameraMoved
+    lodFrame(cameraMoved)
 
       //Set pixel ratio
     axes.pixelRatio   = scene.pixelRatio
@@ -19340,9 +20314,25 @@ function createScene(options) {
     }
 
     //If state changed, then redraw pick buffers
+    pickFrameSeen = true
     if(pickDirty) {
-      pickDirty = false
-      renderPick()
+      if(scene.pickMode === 'lazy') {
+        // Not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
+        schedulePick()
+        if(pickNew) {
+          if(pickWait) {
+            clearTimeout(pickWait)
+          }
+          pickWait = setTimeout(function() {
+            pickWait = null
+          }, 1)
+        }
+        pickNew = false
+      } else if(!lodOn) {
+        //(not in a preview frame: the pick pass follows the frame that draws every point)
+        pickDirty = false
+        renderPick()
+      }
     }
 
     //Recalculate pixel data
@@ -19389,15 +20379,37 @@ function createScene(options) {
       var obj = objects[i]
       obj.axes = axes
       obj.pixelRatio = scene.pixelRatio
-      if(obj.isOpaque && obj.isOpaque()) {
+      if(obj.isOpaque && obj.isOpaque() && !obj.alwaysOnTop) {
         obj.draw(cameraParams)
       }
-      if(obj.isTransparent && obj.isTransparent()) {
+      if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop) {
         hasTransparent = true
       }
     }
 
     if(hasTransparent) {
+      // objects that can draw order independently are split off
+      var oitObjs = []
+      var legacyObjs = false
+      for(var i=0; i<numObjs; ++i) {
+        var obj = objects[i]
+        if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop) {
+          if(obj.drawOIT) {
+            oitObjs.push(obj)
+          } else {
+            legacyObjs = true
+          }
+        }
+      }
+      var oitUse = false
+      oitState.mixed = legacyObjs || axes.isTransparent()
+      if(oitObjs.length > 0) {
+        oitUse = oitPrepare(width, height)
+      } else {
+        oitSetStatus(OIT_LEGACY(oitState.mode === 'off' ? 'off' : 'no-oit-objects'))
+      }
+
+      if(!oitUse || legacyObjs || axes.isTransparent()) {
       //Render transparent pass
       accumBuffer.shape = viewShape
       accumBuffer.bind()
@@ -19412,7 +20424,7 @@ function createScene(options) {
       }
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isOpaque && obj.isOpaque()) {
+        if(obj.isOpaque && obj.isOpaque() && !obj.alwaysOnTop) {
           obj.draw(cameraParams)
         }
       }
@@ -19432,7 +20444,7 @@ function createScene(options) {
 
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isTransparent && obj.isTransparent()) {
+        if(obj.isTransparent && obj.isTransparent() && !obj.alwaysOnTop && !(oitUse && obj.drawOIT)) {
           obj.drawTransparent(cameraParams)
         }
       }
@@ -19449,6 +20461,39 @@ function createScene(options) {
       drawTriangle(gl)
 
       //Turn off blending
+      gl.disable(gl.BLEND)
+      }
+
+      if(oitUse) {
+        renderOIT(oitObjs, width, height)
+      } else {
+        oitRelease()
+      }
+    } else if(scene.oit !== OIT_NONE) {
+      oitRelease()
+      oitSetStatus(OIT_NONE)
+    }
+
+    // objects flagged alwaysOnTop: drawn last, over the composite, no depth test, premultiplied blending
+    var topDrawn = false
+    for(var i=0; i<numObjs; ++i) {
+      var obj = objects[i]
+      if(obj.alwaysOnTop) {
+        if(!topDrawn) {
+          topDrawn = true
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+          gl.viewport(0, 0, width, height)
+          gl.colorMask(true, true, true, true)
+          gl.disable(gl.DEPTH_TEST)
+          gl.enable(gl.BLEND)
+          gl.blendEquation(gl.FUNC_ADD)
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        }
+        obj.draw(cameraParams)
+        obj.drawTransparent(cameraParams)
+      }
+    }
+    if(topDrawn) {
       gl.disable(gl.BLEND)
     }
 
@@ -19540,6 +20585,7 @@ function calcCameraParams(scene, isOrtho) {
     }
   }
 }
+
 
 
 /***/ },
@@ -19779,6 +20825,161 @@ exports.createPickProject = function(gl) {
   return createShader(gl, pickProject)
 }
 
+// ---- order independent transparency shaders ----
+// Variants of the three marker vertex shaders that also output the view depth (oitZ),
+// plus generated fragment shaders for the anchor (0), optical depth (1) and colour (2) passes.
+var OIT_HELPERS = drawFragSrc.split('uniform vec3 fragClipBounds')[0]
+
+function oitPatchVertex(src, assignment, zExpr) {
+  if(src.indexOf(assignment) < 0 || src.indexOf('varying vec3 dataCoordinate;') < 0) {
+    throw new Error('oit: cannot patch vertex shader')
+  }
+  return src.replace('varying vec3 dataCoordinate;', 'varying vec3 dataCoordinate;\nvarying float oitZ;')
+            .replace(assignment, assignment + '\n    oitZ = ' + zExpr + ';')
+}
+
+// o: {pass: 0|1|2, K, anchored, mrt, disc, outline}; disc is the point sprite of a disc marker
+function oitFragSrc(o) {
+  var K = o.K, T = K / 4, i, j, c, s = ''
+  var f1 = function(x) { return x.toFixed(6) }
+  var col = 'interpColor.rgb', araw = 'interpColor.a * opacity'
+  if(o.pass === 1 && o.mrt) s += '#extension GL_EXT_draw_buffers : require\n'
+  if(o.disc) {
+    s += (o.outline ? '#define OUTLINE\n' : '') + 'precision highp float;\n'
+    s += 'uniform float opacity, lineHalf;\nvarying float vA;\nvarying float vB;\nvarying float vHalf;\n'
+    s += '#ifdef OUTLINE\nvarying vec4 interpLine;\n#endif\n'
+    s += 'uniform vec2 oitMap;\nuniform vec2 oitInvSize;\nuniform float oitGroup;\n'
+    col = 'col'
+    araw = 'araw'
+  } else {
+    s += OIT_HELPERS
+    s += 'uniform vec3 fragClipBounds[2];\nuniform float opacity;\nuniform vec2 oitMap;\nuniform vec2 oitInvSize;\nuniform float oitGroup;\n'
+  }
+  if(o.pass > 0 && o.anchored) s += 'uniform sampler2D oitAnchor;\n'
+  if(o.pass === 2) {
+    for(i = 0; i < T; ++i) s += 'uniform sampler2D oitTau' + i + ';\n'
+  }
+  s += 'varying vec4 interpColor;\n' + (o.disc ? '' : 'varying vec3 dataCoordinate;\n') + 'varying float oitZ;\n'
+
+  if(o.pass > 0) {
+    // node coordinate in [0, K-1]: log-plus-linear warp of the distance to the anchor (D),
+    // or linear in the depth extent of the transparent data (D2)
+    s += 'float oitX(float f) {\n'
+    if(o.anchored) {
+      var Klog = K === 8 ? 4 : 8
+      var delta = K === 8 ? 1 / 1024 : 1 / 8192
+      s += '  float u = max(f - texture2D(oitAnchor, gl_FragCoord.xy * oitInvSize).r, 0.0);\n'
+      s += '  float x = ' + f1(Klog) + ' * log(1.0 + u * ' + f1(1 / delta) + ') / ' + f1(Math.log(1 + 1 / delta)) + ' + ' + f1(K - 1 - Klog) + ' * u;\n'
+    } else {
+      s += '  float x = clamp(f, 0.0, 1.0) * ' + f1(K - 1) + ';\n'
+    }
+    s += '  return clamp(x, 0.0, ' + f1(K - 1) + ');\n}\n'
+  }
+  if(o.pass === 2) {
+    s += 'float oitPhi(float N) {\n  return N < 0.01 ? 1.0 - N * (0.5 - N * (0.16666667 - N * 0.041666668)) : (1.0 - exp(-N)) / N;\n}\n'
+  }
+
+  s += 'void main() {\n'
+  if(o.disc) {
+    // the coverage of the transparent disc pass (smooth 1 px edge), the same in all three passes
+    s += '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);\n'
+    s += '  float cf = clamp(vB - d + 0.5, 0.0, 1.0) * clamp(d - vA + 0.5, 0.0, 1.0);\n'
+    s += '  if (interpColor.a * opacity == 0.) cf = 0.;\n'
+    s += '  vec3 col = interpColor.rgb;\n  float araw = interpColor.a * opacity * cf;\n'
+    s += '#ifdef OUTLINE\n'
+    s += '  float e = min(abs(d - vB), vA < 0.0 ? 1e6 : abs(d - vA));\n'
+    s += '  float cl = clamp(lineHalf - e + 0.5, 0.0, 1.0);\n'
+    s += '  float wf = cf * (1.0 - cl);\n'
+    s += '  araw = (interpColor.a * wf + interpLine.a * cl) * opacity;\n'
+    s += '  col = (interpColor.rgb * wf + interpLine.rgb * cl) / max(wf + cl, 1e-6);\n'
+    s += '#endif\n'
+    s += '  if (araw <= 0.0) discard;\n'
+  } else {
+    s += '  if (outOfRange(fragClipBounds[0], fragClipBounds[1], dataCoordinate) || interpColor.a * opacity == 0.) discard;\n'
+  }
+  s += '  float f = (-oitZ - oitMap.x) * oitMap.y;\n'
+  if(o.pass === 0) {
+    // the faint edge fragments of a disc must not set the anchor depth
+    if(o.disc) s += '  if (araw < 0.5 * interpColor.a * opacity) discard;\n'
+    s += '  gl_FragColor = vec4(f, f, f, f);\n}\n'
+    return s
+  }
+  s += '  float a = min(' + araw + ', 0.99609375);\n'
+  s += '  float tau = -log(1.0 - a);\n'
+  s += '  float x = oitX(f);\n'
+  s += '  float k = min(floor(x), ' + f1(K - 2) + ');\n'
+  s += '  float fr = x - k;\n'
+  if(o.pass === 1) {
+    var tent = function(nv) {
+      return 'tau * ((1.0 - fr) * (1.0 - step(0.5, abs(' + nv + ' - k))) + fr * (1.0 - step(0.5, abs(' + nv + ' - k - 1.0))))'
+    }
+    if(o.mrt) {
+      for(i = 0; i < T; ++i) {
+        s += '  gl_FragData[' + i + '] = ' + tent('(vec4(0.0, 1.0, 2.0, 3.0) + ' + f1(4 * i) + ')') + ';\n'
+      }
+    } else {
+      s += '  gl_FragColor = ' + tent('(vec4(0.0, 1.0, 2.0, 3.0) + 4.0 * oitGroup)') + ';\n'
+    }
+    s += '}\n'
+    return s
+  }
+  // colour pass: telescoping weights from the optical-depth nodes
+  s += '  vec2 uv = gl_FragCoord.xy * oitInvSize;\n'
+  s += '  float Tb = 1.0, Wk = 0.0, Wk1 = 0.0, N, W;\n'
+  for(i = 0; i < T; ++i) {
+    s += '  vec4 t' + i + ' = texture2D(oitTau' + i + ', uv);\n'
+    for(c = 0; c < 4; ++c) {
+      j = 4 * i + c
+      s += '  N = t' + i + '.' + 'xyzw'.charAt(c) + '; W = Tb * oitPhi(N);\n'
+      s += '  if(abs(k - ' + f1(j) + ') < 0.5) Wk = W;\n'
+      s += '  if(abs(k + 1.0 - ' + f1(j) + ') < 0.5) Wk1 = W;\n'
+      s += '  Tb *= exp(-N);\n'
+    }
+  }
+  s += '  float w = tau * ((1.0 - fr) * Wk + fr * Wk1);\n'
+  s += '  gl_FragColor = vec4(' + col + ' * w, w);\n}\n'
+  return s
+}
+
+var oitShaderCache = []
+
+// the OIT shaders of one WebGL context
+function oitCacheEntry(gl) {
+  var entry = null
+  for(var i = oitShaderCache.length - 1; i >= 0; --i) {
+    if(oitShaderCache[i].gl === gl) entry = oitShaderCache[i]
+    else if(oitShaderCache[i].gl.isContextLost()) oitShaderCache.splice(i, 1)
+  }
+  if(!entry) {
+    entry = {gl: gl, map: {}}
+    oitShaderCache.push(entry)
+  }
+  return entry
+}
+
+// o: {pass: 0|1|2, K, anchored, mrt}
+function getOITShaders(gl, o) {
+  var entry = oitCacheEntry(gl)
+  var key = o.pass === 0 ? '0' : [o.pass, o.K, o.anchored ? 1 : 0, o.mrt ? 1 : 0].join('-')
+  if(!entry.map[key]) {
+    var frag = oitFragSrc(o)
+    var mk = function(vert) {
+      return createShader(gl, {vertex: vert, fragment: frag, attributes: ATTRIBUTES})
+    }
+    entry.map[key] = {
+      perspective: mk(oitPatchVertex(perspectiveVertSrc, 'dataCoordinate = position;', 'viewPosition.z')),
+      ortho: mk(oitPatchVertex(orthographicVertSrc, 'dataCoordinate = position;', 'viewPosition.z')),
+      project: mk(oitPatchVertex(projectionVertSrc, 'dataCoordinate = dataPosition;', '(view * (model * vec4(dataPosition, 1))).z'))
+    }
+  }
+  return entry.map[key]
+}
+
+
+exports.getOITShaders = getOITShaders
+exports.oitFragSrc = oitFragSrc
+exports.oitCacheEntry = oitCacheEntry
+
 
 /***/ },
 
@@ -19794,6 +20995,7 @@ var createVAO       = __webpack_require__(8116)
 var pool            = __webpack_require__(1888)
 var mat4mult        = __webpack_require__(6760)
 var shaders         = __webpack_require__(1283)
+var createShaderWrapper = __webpack_require__(9405)
 var getGlyph        = __webpack_require__(9366)
 var getSimpleString = __webpack_require__(5964)
 
@@ -19873,6 +21075,19 @@ function PointCloud(
   this.vao             = vao
   this.vertexCount     = 0
   this.lineVertexCount = 0
+
+  // disc markers (see _updateDisc): 'glyph' keeps the vectorised glyph meshes
+  this.markerRender    = 'glyph'
+  this.discActive      = false
+  this.discBlocker     = ''
+  this.discHardEdge    = false
+  this.discSet         = null
+  this.discCur         = null
+  this.lodStride       = 0   // > 1 draws every lodStride-th disc (a preview; never the pick pass)
+  this.discOutline     = false
+  this.lineColorBuffer = null
+  this.sizeBuffer      = null
+  this.pointSizeRange  = null
 
   this.opacity         = 1
   this.hasAlpha        = false
@@ -19980,7 +21195,7 @@ function getClipBounds(bounds) {
   return result
 }
 
-function drawProject(shader, points, camera, pixelRatio) {
+function drawProject(shader, points, camera, pixelRatio, oit) {
   var axesProject = points.axesProject
 
   var gl         = points.gl
@@ -20002,6 +21217,7 @@ function drawProject(shader, points, camera, pixelRatio) {
   VIEW_SHAPE[1] = 2.0/gl.drawingBufferHeight
 
   shader.bind()
+  if(oit) setOITUniforms(shader, oit)
   uniforms.view           = view
   uniforms.projection     = projection
   uniforms.screenSize     = VIEW_SHAPE
@@ -20099,17 +21315,659 @@ var NEG_INFINITY3 = [-1e8, -1e8, -1e8]
 var POS_INFINITY3 = [1e8, 1e8, 1e8]
 var CLIP_GROUP    = [NEG_INFINITY3, POS_INFINITY3]
 
-function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw) {
+// ---------------------------------------------------------------------------
+// Disc markers: a circle marker drawn as one gl.POINTS vertex (round cutout in the fragment shader)
+// instead of a vectorised "●" glyph mesh of 60 to 104 vertices. The disc has the same screen-aligned constant
+// pixel size as the glyph.
+//   '●' circle: filled disc, with an outline ring when marker.line.width is above 0 (lineColor attribute)
+//   '○' circle-open: hollow ring in the marker colour
+// The edge of the disc in the opaque pass is chosen at draw time, see drawDisc.
+// ---------------------------------------------------------------------------
+var DISC_FILL = '●'
+var DISC_OPEN = '○'
+
+var DISC_OUT_OF_RANGE = [
+  'bool outOfRange(float a, float b, float p) {',
+  '  return ((p > max(a, b)) || (p < min(a, b)));',
+  '}',
+  'bool outOfRange(vec3 a, vec3 b, vec3 p) {',
+  '  return (outOfRange(a.x, b.x, p.x) || outOfRange(a.y, b.y, p.y) || outOfRange(a.z, b.z, p.z));',
+  '}'
+].join('\n')
+
+function discVert(outline) {
+  return [
+    outline ? '#define OUTLINE' : '',
+    'precision highp float;',
+    DISC_OUT_OF_RANGE,
+    'attribute vec3 position;',
+    'attribute vec4 color;',
+    'attribute float size;',
+    'attribute vec4 id;',
+    '#ifdef OUTLINE',
+    'attribute vec4 lineColor;',
+    'varying vec4 interpLine;',
+    '#endif',
+    'uniform mat4 model, view, projection;',
+    'uniform vec2 screenSize;',
+    'uniform vec3 clipBounds[2];',
+    'uniform float highlightScale, pixelRatio, unitA, unitB, lineHalf;',
+    'uniform float opacity, lodK;',
+    'uniform vec2 unitCenter;',
+    'uniform vec4 highlightId;',
+    'varying vec4 interpColor;',
+    'varying vec4 pickId;',
+    'varying float vA;',
+    'varying float vB;',
+    'varying float vHalf;',
+    'varying vec2 vDense;',
+    // A preview draws every lodK-th disc. A translucent disc then stands for lodK discs: its alpha a becomes
+    // 1 - (1 - a)^lodK, the cover of lodK discs on one pixel. The factor is 1 for a disc of alpha 1 and for a full draw.
+    'float lodDense(float alpha) {',
+    '  float a = alpha * opacity;',
+    '  if (lodK > 1.0 && a > 0.0 && a < 1.0) {',
+    '    return (1.0 - pow(1.0 - a, lodK)) / a;',
+    '  }',
+    '  return 1.0;',
+    '}',
+    'void main() {',
+    '  if (outOfRange(clipBounds[0], clipBounds[1], position)) {',
+    '    gl_Position = vec4(0, 0, 0, 0);',
+    '    gl_PointSize = 1.0;',
+    '    vA = -1.0; vB = 0.0; vHalf = 1.0;',
+    '    vDense = vec2(1.0);',
+    '  } else {',
+    '    float scale = pixelRatio;',
+    '    if (distance(highlightId.bgr, id.bgr) < 0.001) {',
+    '      scale *= highlightScale;',
+    '    }',
+    '    vec4 clipPosition = projection * (view * (model * vec4(position, 1.0)));',
+    '    clipPosition /= clipPosition.w;',
+    '    gl_Position = clipPosition + vec4(screenSize * scale * size * vec2(unitCenter.x, -unitCenter.y), 0.0, 0.0);',
+    '    vB = scale * size * unitB;',
+    '    vA = unitA < 0.0 ? -1.0 : scale * size * unitA;',
+    '    vHalf = vB + lineHalf + 1.0;',
+    '    gl_PointSize = 2.0 * vHalf;',
+    '    interpColor = color;',
+    '    vDense = vec2(lodDense(color.a), 1.0);',
+    '    interpColor.a *= vDense.x;',
+    '    pickId = id;',
+    '#ifdef OUTLINE',
+    '    interpLine = lineColor;',
+    '    vDense.y = lodDense(lineColor.a);',
+    '    interpLine.a *= vDense.y;',
+    '#endif',
+    '  }',
+    '}'
+  ].join('\n')
+}
+
+function discFrag(outline) {
+  return [
+    outline ? '#define OUTLINE' : '',
+    'precision highp float;',
+    'uniform float opacity, hardEdge, lineHalf, a2c, rim;',
+    'varying vec4 interpColor;',
+    'varying float vA;',
+    'varying float vB;',
+    'varying float vHalf;',
+    'varying vec2 vDense;',
+    '#ifdef OUTLINE',
+    'varying vec4 interpLine;',
+    '#endif',
+    'void main() {',
+    '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
+    '  float cf = hardEdge > 0.5 ? step(d, vB) * step(vA, d)',
+    '                            : clamp(vB - d + 0.5, 0.0, 1.0) * clamp(d - vA + 0.5, 0.0, 1.0);',
+    '  if (interpColor.a * opacity == 0.) cf = 0.;',
+    // (the vertex shader made the alpha of a thinned translucent disc denser; the color takes the same factor)
+    '  vec4 c = vec4(interpColor.rgb * vDense.x, interpColor.a) * (opacity * cf);',
+    '#ifdef OUTLINE',
+    '  float e = min(abs(d - vB), vA < 0.0 ? 1e6 : abs(d - vA));',   // outer edge, plus the inner edge of a ring
+    '  float cl = hardEdge > 0.5 ? step(e, lineHalf) : clamp(lineHalf - e + 0.5, 0.0, 1.0);',
+    '  c = c * (1.0 - cl) + vec4(interpLine.rgb * vDense.y, interpLine.a) * (opacity * cl);',
+    '  if (cf + cl <= 0.0) discard;',
+    '#else',
+    '  if (cf <= 0.0) discard;',
+    '#endif',
+    '  if (rim > -0.5) {',
+    '    if (rim < 0.5 && c.a < 0.999) discard;',   // pass 0: fully covered pixels only (opaque cores, depth written)
+    '    if (rim > 0.5 && (c.a >= 0.999 || c.a <= 0.0)) discard;',   // pass 1: partial-coverage rim pixels, blended over
+    '  }',
+    '  gl_FragColor = a2c > 0.5 ? vec4(c.rgb / max(c.a, 1e-4), c.a) : c;',   // pure a2c: full colour, alpha = coverage (alpha channel is masked)
+    '}'
+  ].join('\n')
+}
+
+var DISC_PICK_FRAG = [
+  'precision highp float;',
+  'uniform float pickGroup, lineHalf;',
+  'varying vec4 pickId;',
+  'varying float vA;',
+  'varying float vB;',
+  'varying float vHalf;',
+  'void main() {',
+  '  float d = length((gl_PointCoord - 0.5) * 2.0 * vHalf);',
+  '  if (d > vB + lineHalf || d < (vA < 0.0 ? vA : vA - lineHalf)) discard;',
+  '  gl_FragColor = vec4(pickGroup, pickId.bgr);',
+  '}'
+].join('\n')
+
+function createDiscShader(gl, outline, pick) {
+  var shader = createShaderWrapper(gl, {vertex: discVert(outline), fragment: pick ? DISC_PICK_FRAG : discFrag(outline)})
+  var attr = shader.attributes
+  attr.position.location = 0
+  attr.color.location = 1
+  attr.size.location = 2
+  attr.id.location = 3
+  if(outline && attr.lineColor) attr.lineColor.location = 4
+  return shader
+}
+
+// 'fill', 'open', or '' when the symbols are anything else
+function discKind(glyphs, n) {
+  var first
+  if(isArrayOrTypedArray(glyphs)) {
+    if(glyphs.length < n || n === 0) return ''
+    first = glyphs[0]
+    for(var i = 0; i < n; ++i) if(glyphs[i] !== first) return ''
+  } else {
+    first = glyphs
+  }
+  return first === DISC_FILL ? 'fill' : first === DISC_OPEN ? 'open' : ''
+}
+
+// Returns '' when the disc path can draw this update, otherwise the reason it cannot
+proto._discBlocker = function(options) {
+  var mode = this.markerRender
+  if(mode !== 'disc' && mode !== 'auto') return 'markerRender is ' + mode
+  if(!options.position && !options.positionsKept) return 'no positions'
+  if(!this.useOrtho) return 'perspective sizing'
+  for(var i = 0; i < 3; ++i) if(this.axesProject[i]) return 'axes projection'
+  var angles = options.angle
+  if(angles && (!isArrayOrTypedArray(angles) || angles.length)) return 'marker angle'
+  var al = options.alignment
+  if(al && (al.length !== 2 || al[0] || al[1])) return 'alignment'
+  var kind = discKind(options.glyph, this._count(options))
+  if(!kind) return 'symbol is not circle or circle-open'
+  return ''
+}
+
+proto._discSetup = function(kind, outline) {
+  var gl = this.gl
+  if(!this.sizeBuffer) this.sizeBuffer = createBuffer(gl)
+  if(outline && !this.lineColorBuffer) this.lineColorBuffer = createBuffer(gl)
+  var key = outline ? 'outline' : 'plain'
+  if(!this.discSet) this.discSet = {}
+  if(!this.discSet[key]) {
+    var attrs = [
+      { buffer: this.pointBuffer, size: 3, type: gl.FLOAT },
+      { buffer: this.colorBuffer, size: 4, type: gl.FLOAT },
+      { buffer: this.sizeBuffer, size: 1, type: gl.FLOAT },
+      { buffer: this.idBuffer, size: 4, type: gl.UNSIGNED_BYTE, normalized: true }
+    ]
+    if(outline) attrs.push({ buffer: this.lineColorBuffer, size: 4, type: gl.FLOAT })
+    this.discSet[key] = {
+      shader: createDiscShader(gl, outline, false),
+      pickShader: createDiscShader(gl, outline, true),
+      vao: createVAO(gl, attrs),
+      attrs: attrs,
+      lod: null
+    }
+  }
+  this.discCur = this.discSet[key]
+  this.discOutline = outline
+  // Radii of the glyph, in the units the glyph shaders use (already divided by the pixelRatio the glyph was cached with).
+  // The disc is centred on the point: the glyph's own centre sits a little off (font bearings, up to ~0.012 * size px)
+  // and differs between glyph cache entries, so it is not reproduced.
+  var font = {family: 'normal', style: 'normal', weight: 'normal', variant: 'normal'}
+  var g = get_glyphData(kind === 'open' ? DISC_OPEN : DISC_FILL, font, this.pixelRatio)
+  var b = g.bounds
+  var cx = 0.5 * (b[0][0] + b[1][0])
+  var cy = 0.5 * (b[0][1] + b[1][1])
+  var lp = g.lines.positions
+  var rs = []
+  var i
+  if(kind === 'fill') {
+    var s = 0
+    for(i = 0; i < lp.length; ++i) s += Math.hypot(lp[i][0] - cx, lp[i][1] - cy)
+    this.discUnit = {cx: 0, cy: 0, a: -1, b: s / lp.length}
+  } else {
+    // ring: outer and inner polygon radii
+    var mp = g.mesh.positions
+    var rmin = Infinity, rmax = -Infinity
+    for(i = 0; i < mp.length; ++i) {
+      var r = Math.hypot(mp[i][0] - cx, mp[i][1] - cy)
+      rs.push(r); rmin = Math.min(rmin, r); rmax = Math.max(rmax, r)
+    }
+    var mid = 0.5 * (rmin + rmax), so = 0, no = 0, si = 0, ni = 0
+    for(i = 0; i < rs.length; ++i) {
+      if(rs[i] > mid) { so += rs[i]; no++ } else { si += rs[i]; ni++ }
+    }
+    this.discUnit = {cx: 0, cy: 0, a: si / ni, b: so / no}
+  }
+}
+
+// Whether a sprite of this marker size (device pixels, +2 for the antialiasing margin) fits the driver's point size cap
+proto._discSizeFits = function(maxSize) {
+  var gl = this.gl
+  var range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)
+  this.pointSizeRange = [range[0], range[1]]
+  var maxPx = 2 * (maxSize * this.discUnit.b * this.pixelRatio * Math.max(1, this.highlightScale || 1) +
+                   this._discLineHalf(this.pixelRatio) + 1)
+  if(maxPx > range[1]) {
+    this.discBlocker = 'marker size ' + maxPx.toFixed(0) + ' px exceeds point size cap ' + range[1]
+    return false
+  }
+  return true
+}
+
+// Positions given as one flat Float32Array (x, y, z per point)
+function isFlatPositions(points) {
+  return !!points && ArrayBuffer.isView(points)
+}
+function positionCount(points) {
+  return isFlatPositions(points) ? Math.floor(points.length / 3) : points.length
+}
+function unflattenPositions(flat) {
+  var n = positionCount(flat)
+  var out = new Array(n)
+  for(var i = 0; i < n; ++i) out[i] = [flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]]
+  out.bounds = flat.bounds
+  return out
+}
+
+// One colour, one size or no pick ids for every point of a trace are
+// drawn from constant vertex attributes instead of per-point buffers (16, 4
+// and 4 bytes a point); the values are the same floats the buffers held
+proto._discConstAttrs = function(gl) {
+  var c = this.discConst
+  if(c && c.color) {
+    gl.disableVertexAttribArray(1)
+    gl.vertexAttrib4f(1, c.color[0], c.color[1], c.color[2], c.color[3])
+  } else gl.enableVertexAttribArray(1)
+  if(c && c.size !== null) {
+    gl.disableVertexAttribArray(2)
+    gl.vertexAttrib1f(2, c.size)
+  } else gl.enableVertexAttribArray(2)
+  if(c && c.noPick) {
+    // the "no highlight" id: hover is off for this trace, so it is never picked
+    gl.disableVertexAttribArray(3)
+    gl.vertexAttrib4f(3, 1, 1, 1, 1)
+  } else gl.enableVertexAttribArray(3)
+}
+
+// The disc path for flat positions with one colour and one size:
+// the positions are uploaded as given when every point is finite
+proto._updateDiscFlat = function(options, points, n, outline) {
+  var colors = options.color
+  var sizes = options.size
+  var color = [0, 0, 0, 1]
+  if(isArrayOrTypedArray(colors)) {
+    if(colors.length === 3) { color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2] }
+    else if(colors.length === 4) {
+      color[0] = colors[0]; color[1] = colors[1]; color[2] = colors[2]; color[3] = colors[3]
+      if(!this.hasAlpha && colors[3] < 1) this.hasAlpha = true
+    }
+  }
+  var size = sizes ? +sizes : 12
+  var pick = options.pick !== false
+
+  // The same positions as at the last update (positionsKept): the position and id buffers stay, and so does
+  // the pick buffer when the size is the same (the pick pass reads neither colour nor opacity)
+  if(options.positionsKept) {
+    var fs = this.flatState
+    if(fs.n !== n || fs.pick !== pick || outline || fs.outline) return false
+    fs.size = size
+    fs.kind = this._kind
+    fs.kept++
+    this.discConst = {color: color, size: size, noPick: !pick}
+    return true
+  }
+
+  var lowerBound = [ Infinity, Infinity, Infinity]
+  var upperBound = [-Infinity,-Infinity,-Infinity]
+  var finite = true
+  // The caller has scanned the points (every point finite, bounds given)
+  var scanned = points.finite === true && !!points.bounds
+  for(var i = 0; i < n && !scanned; ++i) {
+    var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
+    if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) { finite = false; continue }   // NaN or infinite
+    if(x0 < lowerBound[0]) lowerBound[0] = x0
+    if(x0 > upperBound[0]) upperBound[0] = x0
+    if(x1 < lowerBound[1]) lowerBound[1] = x1
+    if(x1 > upperBound[1]) upperBound[1] = x1
+    if(x2 < lowerBound[2]) lowerBound[2] = x2
+    if(x2 > upperBound[2]) upperBound[2] = x2
+  }
+
+  var m = n
+  var positionArray = null
+  var idArray = null
+  if(!finite) {
+    // drop the points that are not finite, as the per-point path does; ids keep the original index
+    positionArray = pool.mallocFloat(3 * n)
+    if(pick) idArray = pool.mallocUint32(n)
+    m = 0
+    for(var i = 0; i < n; ++i) {
+      var x0 = points[3 * i], x1 = points[3 * i + 1], x2 = points[3 * i + 2]
+      if(x0 - x0 !== 0 || x1 - x1 !== 0 || x2 - x2 !== 0) continue
+      positionArray[3 * m] = x0; positionArray[3 * m + 1] = x1; positionArray[3 * m + 2] = x2
+      if(idArray) idArray[m] = i
+      m += 1
+    }
+  } else if(pick) {
+    idArray = pool.mallocUint32(n)
+    for(var i = 0; i < n; ++i) idArray[i] = i
+  }
+
+  // bounds from the doubles the positions were rounded from, when the caller kept them (scatter3d convert)
+  this.bounds = points.bounds || [lowerBound, upperBound]
+  this.points = pick ? points : null   // a trace that is never picked does not keep its positions
+  this.pointCount = n
+  this.vertexCount = m
+  this.lineVertexCount = 0
+  this.discConst = {color: color, size: size, noPick: !pick}
+
+  this.pointBuffer.update(positionArray ? positionArray.subarray(0, 3 * m) : points)
+  this.colorBuffer.update(1)
+  this.sizeBuffer.update(1)
+  if(idArray) this.idBuffer.update(idArray.subarray(0, m))
+  else this.idBuffer.update(1)
+  if(outline) {
+    var lc = options.lineColor, lca = new Float32Array(4 * m), l = [0, 0, 0, 1]
+    if(isArrayOrTypedArray(lc) && (lc.length === 3 || lc.length === 4)) {
+      l[0] = lc[0]; l[1] = lc[1]; l[2] = lc[2]; l[3] = lc.length === 4 ? lc[3] : 1
+      if(!this.hasAlpha && l[3] < 1) this.hasAlpha = true
+    }
+    for(var i = 0; i < m; ++i) { lca[4 * i] = l[0]; lca[4 * i + 1] = l[1]; lca[4 * i + 2] = l[2]; lca[4 * i + 3] = l[3] }
+    this.lineColorBuffer.update(lca)
+  } else if(this.lineColorBuffer) this.lineColorBuffer.update(1)
+  this.glyphBuffer.update(1)
+
+  if(positionArray) pool.free(positionArray)
+  if(idArray) pool.free(idArray)
+  this.flatState = {n: n, pick: pick, outline: !!outline, size: size, kind: this._kind, kept: 0}
+  return true
+}
+
+// Fill the disc buffers, 1 vertex per point. Returns false if the disc path cannot be used.
+// The number of points of an update; with positionsKept, that of the buffers kept from the last one
+proto._count = function(options) {
+  return options.positionsKept ? this.flatState.n : positionCount(options.position)
+}
+
+proto._updateDisc = function(options) {
+  var gl = this.gl
+  var points = options.position
+  var n = this._count(options)
+  var kind = discKind(options.glyph, n)
+  this._kind = kind
+  var outline = this.lineWidth > 0
+  try {
+    this._discSetup(kind, outline)
+  } catch(e) {
+    this.discBlocker = 'disc shader failed: ' + e
+    return false
+  }
+
+  if(isFlatPositions(points) || options.positionsKept) {
+    var fc = options.color
+    var flc = options.lineColor
+    var perPoint = (isArrayOrTypedArray(fc) && isArrayOrTypedArray(fc[0])) || isArrayOrTypedArray(options.size) ||
+                   (outline && isArrayOrTypedArray(flc) && isArrayOrTypedArray(flc[0]))
+    if(!perPoint) {
+      if(!this._discSizeFits(options.size ? +options.size : 12)) return false
+      return this._updateDiscFlat(options, points, n, outline)
+    }
+    if(options.positionsKept) return false
+    points = unflattenPositions(points)
+  }
+
+  var colors = options.color
+  var lineColors = options.lineColor
+  var sizes  = options.size
+
+  var positionArray = pool.mallocFloat(3 * n)
+  var colorArray    = pool.mallocFloat(4 * n)
+  var sizeArray     = pool.mallocFloat(n)
+  var idArray       = pool.mallocUint32(n)
+  var lineArray     = outline ? pool.mallocFloat(4 * n) : null
+
+  var lowerBound = [ Infinity, Infinity, Infinity]
+  var upperBound = [-Infinity,-Infinity,-Infinity]
+  var color = [0, 0, 0, 1]
+  var lineColor = [0, 0, 0, 1]
+  var isColorArray = isArrayOrTypedArray(colors) && isArrayOrTypedArray(colors[0])
+  var isLineColorArray = isArrayOrTypedArray(lineColors) && isArrayOrTypedArray(lineColors[0])
+  var sizeIsArray = isArrayOrTypedArray(sizes)
+  var sizeScalar = sizeIsArray ? 0 : sizes ? +sizes : 12
+  var maxSize = 0
+  var m = 0
+
+  fill_loop:
+  for(var i = 0; i < n; ++i) {
+    var x = points[i]
+    for(var j = 0; j < 3; ++j) {
+      if(isNaN(x[j]) || !isFinite(x[j])) continue fill_loop
+    }
+
+    if(isArrayOrTypedArray(colors)) {
+      var c
+      if(isColorArray) c = i < colors.length ? colors[i] : [0, 0, 0, 0]
+      else c = colors
+      if(c.length === 3) {
+        color[0] = c[0]; color[1] = c[1]; color[2] = c[2]; color[3] = 1
+      } else if(c.length === 4) {
+        color[0] = c[0]; color[1] = c[1]; color[2] = c[2]; color[3] = c[3]
+        // a fully transparent fill under an outline draws nothing: the outline ring stays opaque
+        if(!this.hasAlpha && c[3] < 1 && !(c[3] === 0 && outline)) this.hasAlpha = true
+      }
+    } else {
+      color[0] = color[1] = color[2] = 0
+      color[3] = 1
+    }
+
+    if(outline) {
+      if(isArrayOrTypedArray(lineColors)) {
+        var lc
+        if(isLineColorArray) lc = i < lineColors.length ? lineColors[i] : [0, 0, 0, 0]
+        else lc = lineColors
+        if(lc.length === 3) {
+          lineColor[0] = lc[0]; lineColor[1] = lc[1]; lineColor[2] = lc[2]; lineColor[3] = 1
+        } else if(lc.length === 4) {
+          lineColor[0] = lc[0]; lineColor[1] = lc[1]; lineColor[2] = lc[2]; lineColor[3] = lc[3]
+          if(!this.hasAlpha && lc[3] < 1) this.hasAlpha = true
+        }
+      } else {
+        lineColor[0] = lineColor[1] = lineColor[2] = 0
+        lineColor[3] = 1
+      }
+      lineArray[4 * m]     = lineColor[0]
+      lineArray[4 * m + 1] = lineColor[1]
+      lineArray[4 * m + 2] = lineColor[2]
+      lineArray[4 * m + 3] = lineColor[3]
+    }
+
+    var size = sizeIsArray ? (i < sizes.length ? +sizes[i] : 12) : sizeScalar
+    if(size > maxSize) maxSize = size
+
+    for(var j = 0; j < 3; ++j) {
+      positionArray[3 * m + j] = x[j]
+      if(x[j] > upperBound[j]) upperBound[j] = x[j]
+      if(x[j] < lowerBound[j]) lowerBound[j] = x[j]
+    }
+    colorArray[4 * m]     = color[0]
+    colorArray[4 * m + 1] = color[1]
+    colorArray[4 * m + 2] = color[2]
+    colorArray[4 * m + 3] = color[3]
+    sizeArray[m] = size
+    idArray[m] = i
+    m += 1
+  }
+
+  // Largest sprite in device pixels (+2 for the antialiasing margin) against the driver's point size cap
+  if(!this._discSizeFits(maxSize)) {
+    pool.free(positionArray)
+    pool.free(colorArray)
+    pool.free(sizeArray)
+    pool.free(idArray)
+    if(lineArray) pool.free(lineArray)
+    return false
+  }
+
+  this.bounds = points.bounds || [lowerBound, upperBound]
+  this.points = points
+  this.pointCount = n
+  this.vertexCount = m
+  this.lineVertexCount = 0
+  this.discConst = null
+
+  this.pointBuffer.update(positionArray.subarray(0, 3 * m))
+  this.colorBuffer.update(colorArray.subarray(0, 4 * m))
+  this.sizeBuffer.update(sizeArray.subarray(0, m))
+  this.idBuffer.update(idArray.subarray(0, m))
+  if(outline) this.lineColorBuffer.update(lineArray.subarray(0, 4 * m))
+  else if(this.lineColorBuffer) this.lineColorBuffer.update(1)
+  this.glyphBuffer.update(1) // release the glyph buffer, it is not used by discs
+
+  pool.free(positionArray)
+  pool.free(colorArray)
+  pool.free(sizeArray)
+  pool.free(idArray)
+  if(lineArray) pool.free(lineArray)
+  return true
+}
+
+// Half width in device pixels of the outline ring. The ring is drawn in the fragment shader, not with GL lines, so
+// marker.line.width applies as requested: ALIASED_LINE_WIDTH_RANGE only limits the glyph path.
+proto._discLineHalf = function(pixelRatio) {
+  if(!this.discOutline) return 0
+  return 0.5 * this.lineWidth * pixelRatio
+}
+
+// the discs a preview can thin out (0 when the markers are not discs)
+proto.lodPoints = function() {
+  return this.discActive ? this.vertexCount : 0
+}
+
+// A second vertex array of the same buffers with the element indices 0, k, 2k, ... for a preview of every
+// k-th disc; kept until k or the number of discs changes. Null when 32-bit element indices are missing.
+proto._discLod = function(set, k) {
+  var gl = this.gl
+  var count = Math.ceil(this.vertexCount / k)
+  var lod = set.lod
+  if(lod && lod.k === k && lod.count === count) return lod
+  if(this.lodIndex32 === undefined) {
+    this.lodIndex32 = !!((typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) ||
+                         gl.getExtension('OES_element_index_uint'))
+  }
+  if(!this.lodIndex32 || !count) return null
+  var index = new Uint32Array(count)
+  for(var i = 0; i < count; ++i) index[i] = i * k
+  if(lod) {
+    lod.elements.update(index)
+  } else {
+    lod = set.lod = {elements: createBuffer(gl, index, gl.ELEMENT_ARRAY_BUFFER)}
+    lod.vao = createVAO(gl, set.attrs, lod.elements, gl.UNSIGNED_INT)
+  }
+  lod.k = k
+  lod.count = count
+  return lod
+}
+
+function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {
+  var gl = points.gl
+  var set = points.discCur
+  var shader = oitShader || (pick ? set.pickShader : set.shader)
+  var uniforms = shader.uniforms
+  shader.bind()
+  if(oit) setOITUniforms(shader, oit)
+  uniforms.model      = camera.model      || IDENTITY
+  uniforms.view       = camera.view       || IDENTITY
+  uniforms.projection = camera.projection || IDENTITY
+  VIEW_SHAPE[0]       = 2.0/gl.drawingBufferWidth
+  VIEW_SHAPE[1]       = 2.0/gl.drawingBufferHeight
+  uniforms.screenSize     = VIEW_SHAPE
+  uniforms.highlightId    = points.highlightId
+  uniforms.highlightScale = points.highlightScale
+  uniforms.clipBounds     = points.axes.bounds
+  uniforms.opacity        = points.opacity
+  uniforms.pickGroup      = points.pickId / 255.0
+  uniforms.pixelRatio     = pixelRatio
+  uniforms.unitA          = points.discUnit.a
+  uniforms.unitB          = points.discUnit.b
+  uniforms.unitCenter     = [points.discUnit.cx, points.discUnit.cy]
+  uniforms.lineHalf       = points._discLineHalf(pixelRatio)
+  // Opaque pass, soft edges, in order of preference:
+  //  1. Multisampled target and an opaque clear alpha: pure alpha-to-coverage. Full colour, blending off, alpha written as
+  //     coverage only (the alpha channel is masked off, it stays 1). Every sample is either fully this disc (with depth) or
+  //     untouched, so the result does not depend on draw order, exactly like MSAA of the glyph meshes.
+  //  2. Transparent canvas (the plotly default scene background) or an export: hard cores with depth write, then the
+  //     antialiased rim blended over (premultiplied) with the depth test and no depth write. This doubles the draw cost, so
+  //     interactive draws only use it when points.discRimScreen is set; otherwise they keep the hard alpha-1 edge.
+  var samples = hard && !pick ? gl.getParameter(gl.SAMPLES) : 0
+  var clearAlpha = hard && !pick ? gl.getParameter(gl.COLOR_CLEAR_VALUE)[3] : 0
+  var a2c = !!(hard && !pick && points.discA2C !== false && samples > 0 && clearAlpha >= 0.999)
+  var rimPass = !!(hard && !pick && !a2c && !points.discHardEdge &&
+                   (points.discExport || (points.discRimScreen === true && samples > 0)))
+  uniforms.hardEdge       = (hard && !a2c && !rimPass || points.discHardEdge) ? 1 : 0
+  points.discPath         = pick ? 'pick' : a2c ? 'a2c' : rimPass ? 'rim' : (hard || points.discHardEdge) ? 'hard' : 'smooth'   // last draw path, for diagnostics
+  uniforms.a2c            = a2c ? 1 : 0
+  uniforms.rim            = rimPass ? 0 : -1
+  if(a2c) {
+    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.disable(gl.BLEND)
+    gl.colorMask(true, true, true, false)
+  }
+
+  // a preview draws every lodStride-th disc through an index buffer; the pick pass draws them all
+  var vao = set.vao
+  var count = points.vertexCount
+  var lod = !pick && points.lodStride > 1 ? points._discLod(set, points.lodStride) : null
+  if(lod) {
+    vao = lod.vao
+    count = lod.count
+  }
+  // the thinned discs are drawn denser, see lodDense in the vertex shader
+  uniforms.lodK = lod ? points.lodStride : 1
+  vao.bind()
+  points._discConstAttrs(gl)
+  vao.draw(gl.POINTS, count)
+  if(rimPass) {
+    uniforms.rim = 1
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.depthMask(false)
+    vao.draw(gl.POINTS, count)
+    gl.depthMask(true)
+    gl.disable(gl.BLEND)
+  }
+  vao.unbind()
+  if(a2c) {
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.colorMask(true, true, true, true)
+  }
+}
+
+function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw, oit) {
   var gl = points.gl
 
   if(transparent === points.projectHasAlpha || forceDraw) {
-    drawProject(pshader, points, camera, pixelRatio)
+    drawProject(pshader, points, camera, pixelRatio, oit)
   }
 
   if(transparent === points.hasAlpha || forceDraw) {
 
+    if(points.discActive) {
+      var isPick = pshader === points.pickProjectShader
+      drawDisc(points, camera, pixelRatio, isPick, isPick || !transparent)
+      return
+    }
+
     shader.bind()
     var uniforms = shader.uniforms
+    if(oit) setOITUniforms(shader, oit)
 
     uniforms.model      = camera.model      || IDENTITY
     uniforms.view       = camera.view       || IDENTITY
@@ -20157,6 +22015,53 @@ proto.drawTransparent = function(camera) {
   drawFull(shader, this.projectShader, this, camera, this.pixelRatio, true, false)
 }
 
+// ---- draw this object into one of the order independent passes ----
+proto.isOIT = true
+
+function setOITUniforms(shader, oit) {
+  var u = shader.uniforms
+  u.oitMap = oit.map
+  u.oitInvSize = oit.invSize
+  u.oitGroup = oit.group
+  if(oit.pass > 0 && oit.anchored) u.oitAnchor = oit.anchorUnit
+  if(oit.pass === 2) {
+    for(var i = 0; i < oit.K / 4; ++i) u['oitTau' + i] = oit.tauUnit + i
+  }
+}
+
+// The disc shaders for the OIT passes: the disc vertex shader plus the view depth, and the OIT fragment shader
+function getOITDiscShader(gl, o, outline) {
+  var entry = shaders.oitCacheEntry(gl)
+  var key = 'disc-' + (outline ? 'o-' : 'p-') + (o.pass === 0 ? '0' : [o.pass, o.K, o.anchored ? 1 : 0, o.mrt ? 1 : 0].join('-'))
+  if(!entry.map[key]) {
+    var vert = discVert(outline)
+    var anchor = '    interpColor = color;'
+    if(vert.indexOf(anchor) < 0 || vert.indexOf('varying float vA;') < 0) throw new Error('oit: cannot patch disc vertex shader')
+    vert = vert.replace('varying float vA;', 'varying float vA;\nvarying float oitZ;')
+               .replace(anchor, anchor + '\n    oitZ = (view * (model * vec4(position, 1.0))).z;')
+    var frag = shaders.oitFragSrc({pass: o.pass, K: o.K, anchored: o.anchored, mrt: o.mrt, disc: true, outline: outline})
+    var shader = createShaderWrapper(gl, {vertex: vert, fragment: frag})
+    var attr = shader.attributes
+    attr.position.location = 0
+    attr.color.location = 1
+    attr.size.location = 2
+    attr.id.location = 3
+    if(outline && attr.lineColor) attr.lineColor.location = 4
+    entry.map[key] = shader
+  }
+  return entry.map[key]
+}
+
+proto.drawOIT = function(camera, oit) {
+  if(this.discActive) {
+    if(this.hasAlpha) drawDisc(this, camera, this.pixelRatio, false, false, getOITDiscShader(this.gl, oit, this.discOutline), oit)
+    return
+  }
+  var sh = shaders.getOITShaders(this.gl, oit)
+  var shader = this.useOrtho ? sh.ortho : sh.perspective
+  drawFull(shader, sh.project, this, camera, this.pixelRatio, true, false, oit)
+}
+
 proto.drawPick = function(camera) {
   var shader = this.useOrtho ? this.pickOrthoShader : this.pickPerspectiveShader
   drawFull(shader, this.pickProjectShader, this, camera, 1, true, true)
@@ -20169,15 +22074,28 @@ proto.pick = function(selected) {
   if(selected.id !== this.pickId) {
     return null
   }
+  // A cloud that is never picked gives no hit. Nor does one with more points than the 24 bits of the point index
+  // in the pick buffer can tell apart (the last value means none): its ids would name other points
+  if(this.noPick || this.pointCount > 16777215) {
+    return null
+  }
   var x = selected.value[2] + (selected.value[1]<<8) + (selected.value[0]<<16)
   if(x >= this.pointCount || x < 0) {
     return null
   }
 
+  if(!this.points) return null
+
   //Unpack result
-  var coord = this.points[x]
   var result = this._selectResult
   result.index = x
+  if(isFlatPositions(this.points)) {
+    for(var i=0; i<3; ++i) {
+      result.position[i] = result.dataCoordinate[i] = this.points[3 * x + i]
+    }
+    return result
+  }
+  var coord = this.points[x]
   for(var i=0; i<3; ++i) {
     result.position[i] = result.dataCoordinate[i] = coord[i]
   }
@@ -20311,8 +22229,39 @@ proto.update = function(options) {
   //Set dirty flag
   this.dirty = true
 
+  // A cloud that is never picked (hoverinfo 'skip'). The scene draws no pick pass when no object can be picked.
+  if('pick' in options) this.noPick = options.pick === false
+
   //Create new buffers
   var points = options.position
+
+  //Circle markers as 1 vertex discs
+  if('markerRender' in options) this.markerRender = options.markerRender
+  if('discHardEdge' in options) this.discHardEdge = !!options.discHardEdge
+  // With positionsKept the caller sends no positions; if the buffers of the last update cannot serve
+  // this one, positionsMissing asks for them
+  var kept = !!options.positionsKept
+  this.positionsMissing = false
+  if(!kept) this.flatState = null
+  else if(!this.flatState) {
+    this.positionsMissing = true
+    return
+  }
+  this.discBlocker = this._discBlocker(options)
+  this.discActive = false
+  if(!this.discBlocker && this._updateDisc(options)) {
+    this.discActive = true
+    return
+  }
+  if(kept) {
+    this.flatState = null
+    this.positionsMissing = true
+    return
+  }
+  if(this.sizeBuffer) this.sizeBuffer.update(1) // release the disc buffers while glyphs are in use
+  if(this.lineColorBuffer) this.lineColorBuffer.update(1)
+  this.discConst = null
+  if(isFlatPositions(points)) points = unflattenPositions(points)
 
   //Text font
   var font = {
@@ -20379,7 +22328,7 @@ proto.update = function(options) {
       var glyphBounds = glyphData.bounds
 
       triVertexCount  += glyphMesh.cells.length * 3
-      lineVertexCount += glyphLines.edges.length * 2
+      if(this.lineWidth > 0) lineVertexCount += glyphLines.edges.length * 2
     }
   }
 
@@ -20575,7 +22524,7 @@ proto.update = function(options) {
         }
       }
 
-      var cells = glyphLines.edges
+      var cells = this.lineWidth > 0 ? glyphLines.edges : []
       var verts = glyphLines.positions
 
       for(var j=0; j<cells.length; ++j) {
@@ -20602,7 +22551,7 @@ proto.update = function(options) {
   }
 
   //Update bounds
-  this.bounds = [lowerBound, upperBound]
+  this.bounds = points.bounds || [lowerBound, upperBound]
 
   //Save points
   this.points = points
@@ -20635,6 +22584,19 @@ proto.dispose = function() {
 
   //Vertex array
   this.vao.dispose()
+  if(this.discSet) {
+    for(var k in this.discSet) {
+      this.discSet[k].shader.dispose()
+      this.discSet[k].pickShader.dispose()
+      this.discSet[k].vao.dispose()
+      if(this.discSet[k].lod) {
+        this.discSet[k].lod.vao.dispose()
+        this.discSet[k].lod.elements.dispose()
+      }
+    }
+    this.sizeBuffer.dispose()
+    if(this.lineColorBuffer) this.lineColorBuffer.dispose()
+  }
 
   //Buffers
   this.pointBuffer.dispose()
@@ -20868,6 +22830,18 @@ proto.query = function(x, y, radius) {
      c0,
      [c1, c2, c3],
      Math.sqrt(closest[2]))
+}
+
+// Read the buffer back now (a pick pass drawn on demand is queried at once)
+proto.sync = function() {
+  if(!this.gl) {
+    return
+  }
+  if(this._readTimeout) {
+    clearTimeout(this._readTimeout)
+  }
+  this._readCallback()
+  this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null)
 }
 
 proto.dispose = function() {
