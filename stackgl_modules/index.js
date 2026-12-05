@@ -18673,477 +18673,774 @@ function createCamera(element, options) {
 "use strict";
 
 
-// Order independent transparency for gl-plot3d: probe, render targets, composite shader and depth extent.
-// The render loop (scene.js) drives the passes; objects draw themselves through obj.drawOIT.
+// Order independent transparency for the transparent objects of a scene.
+//
+// Each transparent fragment adds its optical depth, -log(1 - alpha), to 16 depth nodes of its pixel.
+// A second pass weights its color by the transmittance of the nodes in front of it. Every pass blends
+// by addition (the anchor by MIN), so the picture does not depend on the order of the draw calls.
+//
+//   depth          the opaque objects, into the depth buffer of the targets
+//   anchor         the nearest transparent depth of each pixel, where its nodes start (needs MIN blending;
+//                  without it the nodes span the depth extent of the transparent objects)
+//   optical depth  16 nodes in 4 RGBA float textures: one pass with multiple render targets, else 4
+//   color          each fragment weighted by the transmittance in front of it
+//   composite      over the frame, with the coverage 1 - exp(-total optical depth)
+//
+// An object takes part if it has a drawOIT(camera, context) method. The README describes the context.
 
-var createGLShader = __webpack_require__(9405)
-var drawTriangle   = __webpack_require__(7169)
+var glslify      = __webpack_require__(3236)
+var createShader = __webpack_require__(9405)
+var drawTriangle = __webpack_require__(7169)
 
-// ---- Order independent transparency: per-pixel transmittance binning ----
-// D: anchor pass (nearest transparent depth) + optical-depth pass + colour pass + composite.
-// D2: the same without the anchor (global nodes over the depth extent of the transparent data).
-// Everything is additive (or MIN for the anchor), so draw order does not matter.
-var OIT_VARIANTS = {
-  'D8':    {K: 8,  anchored: true},
-  'D16':   {K: 16, anchored: true},
-  'D2-8':  {K: 8,  anchored: false},
-  'D2-16': {K: 16, anchored: false}
+var vertSrc      = glslify(["precision mediump float;\n#define GLSLIFY 1\nattribute vec2 position;\nvarying vec2 uv;\nvoid main() {\n  uv = position;\n  gl_Position = vec4(position, 0, 1);\n}"])
+var compositeSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nuniform sampler2D accumulation;\nuniform sampler2D opticalDepth0, opticalDepth1, opticalDepth2, opticalDepth3;\nuniform vec2 invSize;\n\nvoid main() {\n  vec2 uv = gl_FragCoord.xy * invSize;\n  vec4 t0 = texture2D(opticalDepth0, uv);\n  vec4 t1 = texture2D(opticalDepth1, uv);\n  vec4 t2 = texture2D(opticalDepth2, uv);\n  vec4 t3 = texture2D(opticalDepth3, uv);\n  float total = 0.0;\n  total += t0.x + t0.y + t0.z + t0.w;\n  total += t1.x + t1.y + t1.z + t1.w;\n  total += t2.x + t2.y + t2.z + t2.w;\n  total += t3.x + t3.y + t3.z + t3.w;\n  if(total <= 0.0) discard;\n  float coverage = 1.0 - exp(-total);\n  vec4 sum = texture2D(accumulation, uv);\n  gl_FragColor = vec4(sum.rgb / max(sum.a, 1e-30) * coverage, coverage);\n}\n"])
+var probeDrawSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nuniform float v;\n\nvoid main() {\n  gl_FragColor = vec4(v, 2.0 * v, v / 3.0, 1.0);\n}\n"])
+var probeMRTSrc  = glslify(["#extension GL_EXT_draw_buffers : require\nprecision highp float;\n#define GLSLIFY 1\n\nvoid main() {\n  gl_FragData[0] = vec4(0.5);\n  gl_FragData[1] = vec4(0.25);\n}\n"])
+var probeReadSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nuniform sampler2D tex;\nuniform vec4 scale;\n\nvoid main() {\n  gl_FragColor = texture2D(tex, vec2(0.5)) * scale;\n}\n"])
+
+module.exports = createOIT
+
+var NODES       = 16
+var TEXTURES    = NODES / 4
+var ATTRIBUTES  = [{name: 'position', type: 'vec2'}]
+var STATUS_KEYS = ['active', 'reason', 'anchored', 'mrt', 'nodes', 'passes', 'format', 'mixed', 'bytes']
+
+function flushErrors(gl) {
+  while(gl.getError() !== gl.NO_ERROR) {}
 }
 
-// TEST HOOKS ONLY. window.__plotlyOITTestHooks = {disableExt: ['WEBGL_draw_buffers', ...] (pretend these extensions
-// are missing), failAlloc: true (make the render target allocation fail), anchorF32: true (32 bit anchor instead of
-// 16 bit), noReuse: true (own colour and depth targets instead of sharing the accumBuffer's), timerLog: [] (record
-// per-pass EXT_disjoint_timer_query timers; costs nothing when unset)}. The object is read when a scene is created
-// and again on scene.setOIT() / scene.resetOIT(), never per frame. variant: 'D8' | 'D2-8' | 'D2-16' selects another
-// node count or the variant without the anchor pass (default 'D16'). Nothing here is a supported API.
-var OIT_HOOKS = {}
-
-function oitLoadHooks() {
-  OIT_HOOKS = (typeof window !== 'undefined' && window.__plotlyOITTestHooks) || {}
-}
-
-function oitDisabledExt() {
-  return OIT_HOOKS.disableExt || []
-}
-
-// getExtension that honours the test hook disableExt
-function oitExt(gl, name) {
-  if(oitDisabledExt().indexOf(name) >= 0) return null
-  return gl.getExtension(name)
-}
-
-var OIT_VERT = 'precision mediump float;\nattribute vec2 position;\nvoid main() {\n  gl_Position = vec4(position, 0, 1);\n}'
-
-function oitMakeTex(gl, w, h, type) {
-  var t = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, t)
+function makeTexture(gl, width, height, type) {
+  var texture = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, texture)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, type, null)
-  return t
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, type, null)
+  return texture
 }
 
-function oitProbeShader(gl, body, withMRT) {
-  var frag = (withMRT ? '#extension GL_EXT_draw_buffers : require\n' : '') +
-    'precision highp float;\nuniform float v;\nvoid main() {\n' + body + '\n}'
-  return createGLShader(gl, OIT_VERT, frag, null, [{name: 'position', type: 'vec2'}])
+function bytesPerPixel(format) {
+  return format === 'float32' ? 16 : 8
 }
 
-// reads the 2x2 float texture `tex` through a decoding pass into an RGBA8 target
-function oitReadTex(gl, decode, rgba8Fbo, tex, scale) {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, rgba8Fbo)
-  gl.viewport(0, 0, 2, 2)
-  gl.disable(gl.BLEND)
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  decode.bind()
-  decode.uniforms.tex = 0
-  decode.uniforms.scale = scale
-  drawTriangle(gl)
-  var px = new Uint8Array(4)
-  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
-  return px
+//Size of the render targets of a configuration: 4 optical depth textures, the anchor, a 16 bit depth buffer,
+//and the accumulation unless the scene shares a texture for it
+function targetBytes(config, width, height, shared) {
+  return width * height * (
+    TEXTURES * bytesPerPixel(config.depthFormat) +
+    (shared ? 0 : bytesPerPixel(config.format)) +
+    (config.anchored ? bytesPerPixel(config.anchorFormat) : 0) +
+    2)
 }
 
-function oitClose(px, want, tol) {
-  for(var i = 0; i < 4; ++i) {
-    if(Math.abs(px[i] - want[i]) > tol) return false
+//Capability probe: what one float type does on this context, tested on a 2x2 target
+
+function close(pixel, want) {
+  for(var i=0; i<4; ++i) {
+    if(Math.abs(pixel[i] - want[i]) > 4) {
+      return false
+    }
   }
   return true
 }
 
-// Functional 2x2 render-and-blend test of one float format. Returns what actually works.
-function oitTestFormat(gl, type, mm, db) {
-  var out = {complete: false, add: false, clear: false, minmax: false, mrt: false}
-  var tmp = []
-  var fbo = gl.createFramebuffer()
-  var fbo2 = gl.createFramebuffer()
-  var dfbo = gl.createFramebuffer()
-  var texA = oitMakeTex(gl, 2, 2, type)
-  var texB = oitMakeTex(gl, 2, 2, type)
-  var texD = oitMakeTex(gl, 2, 2, gl.UNSIGNED_BYTE)
-  var decode = null, draw = null, drawMRT = null
+//Reads a float texture through a pass that scales it into an RGBA8 target
+function readTexture(p, texture, scale) {
+  var gl = p.gl
+  gl.bindFramebuffer(gl.FRAMEBUFFER, p.readFbo)
+  gl.viewport(0, 0, 2, 2)
+  gl.disable(gl.BLEND)
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, texture)
+  p.read.bind()
+  p.read.uniforms.tex = 0
+  p.read.uniforms.scale = scale
+  drawTriangle(gl)
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p.pixel)
+  return p.pixel
+}
+
+function bindTarget(p) {
+  var gl = p.gl
+  gl.bindFramebuffer(gl.FRAMEBUFFER, p.fbo)
+  gl.viewport(0, 0, 2, 2)
+}
+
+//Additive blending keeps values above 1 and sums three draws
+function testAdd(p) {
+  var gl = p.gl
+  bindTarget(p)
+  gl.clearColor(0, 0, 0, 0)
+  gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.enable(gl.BLEND)
+  gl.blendEquation(gl.FUNC_ADD)
+  gl.blendFunc(gl.ONE, gl.ONE)
+  p.draw.bind()
+  p.draw.uniforms.v = 0.75
+  for(var i=0; i<3; ++i) {
+    drawTriangle(gl)
+  }
+  return close(readTexture(p, p.texA, [0.25, 0.125, 0.5, 0.25]), [143, 143, 96, 191]) &&
+    gl.getError() === gl.NO_ERROR
+}
+
+//Clear values above 1 are kept (the anchor is cleared to a large depth)
+function testClear(p) {
+  var gl = p.gl
+  bindTarget(p)
+  gl.clearColor(5, 5, 5, 5)
+  gl.clear(gl.COLOR_BUFFER_BIT)
+  return close(readTexture(p, p.texA, [0.125, 0.125, 0.125, 0.125]), [159, 159, 159, 159])
+}
+
+//MIN blending (the anchor)
+function testMin(p, minmax) {
+  var gl = p.gl
+  bindTarget(p)
+  gl.enable(gl.BLEND)
+  gl.blendEquation(minmax.MIN_EXT)
+  gl.blendFunc(gl.ONE, gl.ONE)
+  p.draw.bind()
+  p.draw.uniforms.v = 0.7
+  drawTriangle(gl)
+  p.draw.uniforms.v = 0.3
+  drawTriangle(gl)
+  p.draw.uniforms.v = 0.9
+  drawTriangle(gl)
+  gl.blendEquation(gl.FUNC_ADD)
+  return close(readTexture(p, p.texA, [1, 0.5, 1, 1]), [77, 77, 26, 255]) &&
+    gl.getError() === gl.NO_ERROR
+}
+
+//Two color attachments written by one draw
+function testMRT(p, drawBuffers) {
+  var gl = p.gl
+  if(gl.getParameter(drawBuffers.MAX_DRAW_BUFFERS_WEBGL) < 2) {
+    return false
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, p.fboMRT)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, p.texA, 0)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, drawBuffers.COLOR_ATTACHMENT1_WEBGL, gl.TEXTURE_2D, p.texB, 0)
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    return false
+  }
+  p.drawMRT = createShader(gl, vertSrc, probeMRTSrc, null, ATTRIBUTES)
+  drawBuffers.drawBuffersWEBGL([drawBuffers.COLOR_ATTACHMENT0_WEBGL, drawBuffers.COLOR_ATTACHMENT1_WEBGL])
+  gl.viewport(0, 0, 2, 2)
+  gl.clearColor(0, 0, 0, 0)
+  gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.enable(gl.BLEND)
+  gl.blendFunc(gl.ONE, gl.ONE)
+  p.drawMRT.bind()
+  drawTriangle(gl)
+  drawTriangle(gl)
+  var first = close(readTexture(p, p.texA, [0.5, 0.5, 0.5, 0.5]), [128, 128, 128, 128])
+  var second = close(readTexture(p, p.texB, [0.5, 0.5, 0.5, 0.5]), [64, 64, 64, 64])
+  return first && second && gl.getError() === gl.NO_ERROR
+}
+
+function disposeProbe(p) {
+  var gl = p.gl
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  gl.bindTexture(gl.TEXTURE_2D, null)
+  gl.disable(gl.BLEND)
+  gl.blendEquation(gl.FUNC_ADD)
+  gl.deleteFramebuffer(p.fbo)
+  gl.deleteFramebuffer(p.fboMRT)
+  gl.deleteFramebuffer(p.readFbo)
+  gl.deleteTexture(p.texA)
+  gl.deleteTexture(p.texB)
+  gl.deleteTexture(p.texRead)
+  if(p.read) {
+    p.read.dispose()
+  }
+  if(p.draw) {
+    p.draw.dispose()
+  }
+  if(p.drawMRT) {
+    p.drawMRT.dispose()
+  }
+}
+
+//Renders to a 2x2 target of one float type and blends on it. A step that fails or throws counts as missing.
+function testFormat(gl, type, minmax, drawBuffers) {
+  var result = {complete: false, add: false, clear: false, min: false, mrt: false}
+  var p = {
+    gl:      gl,
+    pixel:   new Uint8Array(4),
+    fbo:     gl.createFramebuffer(),
+    fboMRT:  gl.createFramebuffer(),
+    readFbo: gl.createFramebuffer(),
+    texA:    makeTexture(gl, 2, 2, type),
+    texB:    makeTexture(gl, 2, 2, type),
+    texRead: makeTexture(gl, 2, 2, gl.UNSIGNED_BYTE),
+    read:    null,
+    draw:    null,
+    drawMRT: null
+  }
   try {
-    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dfbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texD, 0)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0)
-    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return out
-    out.complete = true
-
-    decode = createGLShader(gl, OIT_VERT,
-      'precision highp float;\nuniform sampler2D tex;\nuniform vec4 scale;\nvoid main() {\n  gl_FragColor = texture2D(tex, vec2(0.5)) * scale;\n}',
-      null, [{name: 'position', type: 'vec2'}])
-    draw = oitProbeShader(gl, 'gl_FragColor = vec4(v, 2.0 * v, v / 3.0, 1.0);')
-
-    gl.disable(gl.DEPTH_TEST)
-    gl.disable(gl.CULL_FACE)
-    gl.colorMask(true, true, true, true)
-    gl.depthMask(false)
-
-    // 1. additive blending keeps values above 1 and sums three draws
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.viewport(0, 0, 2, 2)
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.enable(gl.BLEND)
-    gl.blendEquation(gl.FUNC_ADD)
-    gl.blendFunc(gl.ONE, gl.ONE)
-    draw.bind()
-    draw.uniforms.v = 0.75
-    for(var i = 0; i < 3; ++i) drawTriangle(gl)
-    var px = oitReadTex(gl, decode, dfbo, texA, [0.25, 0.125, 0.5, 0.25])
-    out.add = oitClose(px, [143, 143, 96, 191], 4) && gl.getError() === gl.NO_ERROR
-
-    // 2. clear values above 1 are kept (the anchor is cleared to a large depth)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.viewport(0, 0, 2, 2)
-    gl.clearColor(5, 5, 5, 5)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    px = oitReadTex(gl, decode, dfbo, texA, [0.125, 0.125, 0.125, 0.125])
-    out.clear = oitClose(px, [159, 159, 159, 159], 4)
-
-    // 3. MIN blending (the anchor) on this format
-    if(mm) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-      gl.viewport(0, 0, 2, 2)
-      gl.enable(gl.BLEND)
-      gl.blendEquation(mm.MIN_EXT)
-      gl.blendFunc(gl.ONE, gl.ONE)
-      draw.bind()
-      draw.uniforms.v = 0.7
-      drawTriangle(gl)
-      draw.uniforms.v = 0.3
-      drawTriangle(gl)
-      draw.uniforms.v = 0.9
-      drawTriangle(gl)
-      gl.blendEquation(gl.FUNC_ADD)
-      px = oitReadTex(gl, decode, dfbo, texA, [1, 0.5, 1, 1])
-      out.minmax = oitClose(px, [77, 77, 26, 255], 4) && gl.getError() === gl.NO_ERROR
-    }
-
-    // 4. two colour attachments written by one draw (WEBGL_draw_buffers)
-    if(db && gl.getParameter(db.MAX_DRAW_BUFFERS_WEBGL) >= 2) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo2)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, db.COLOR_ATTACHMENT1_WEBGL, gl.TEXTURE_2D, texB, 0)
-      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-        drawMRT = oitProbeShader(gl, 'gl_FragData[0] = vec4(0.5);\n  gl_FragData[1] = vec4(0.25);', true)
-        db.drawBuffersWEBGL([db.COLOR_ATTACHMENT0_WEBGL, db.COLOR_ATTACHMENT1_WEBGL])
-        gl.viewport(0, 0, 2, 2)
-        gl.clearColor(0, 0, 0, 0)
-        gl.clear(gl.COLOR_BUFFER_BIT)
-        gl.enable(gl.BLEND)
-        gl.blendFunc(gl.ONE, gl.ONE)
-        drawMRT.bind()
-        drawTriangle(gl)
-        drawTriangle(gl)
-        var pa = oitReadTex(gl, decode, dfbo, texA, [0.5, 0.5, 0.5, 0.5])
-        var pb = oitReadTex(gl, decode, dfbo, texB, [0.5, 0.5, 0.5, 0.5])
-        out.mrt = oitClose(pa, [128, 128, 128, 128], 4) && oitClose(pb, [64, 64, 64, 64], 4) &&
-          gl.getError() === gl.NO_ERROR
+    flushErrors(gl)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, p.readFbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, p.texRead, 0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, p.fbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, p.texA, 0)
+    result.complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+    if(result.complete) {
+      p.read = createShader(gl, vertSrc, probeReadSrc, null, ATTRIBUTES)
+      p.draw = createShader(gl, vertSrc, probeDrawSrc, null, ATTRIBUTES)
+      gl.disable(gl.DEPTH_TEST)
+      gl.disable(gl.CULL_FACE)
+      gl.colorMask(true, true, true, true)
+      gl.depthMask(false)
+      result.add = testAdd(p)
+      result.clear = testClear(p)
+      if(minmax) {
+        result.min = testMin(p, minmax)
+      }
+      if(drawBuffers) {
+        result.mrt = testMRT(p, drawBuffers)
       }
     }
   } catch(e) {
-    out.error = String(e && e.message || e)
   } finally {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    gl.disable(gl.BLEND)
-    gl.blendEquation(gl.FUNC_ADD)
-    gl.deleteFramebuffer(fbo)
-    gl.deleteFramebuffer(fbo2)
-    gl.deleteFramebuffer(dfbo)
-    gl.deleteTexture(texA)
-    gl.deleteTexture(texB)
-    gl.deleteTexture(texD)
-    if(decode) decode.dispose()
-    if(draw) draw.dispose()
-    if(drawMRT) drawMRT.dispose()
-    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
+    disposeProbe(p)
+    flushErrors(gl)
   }
-  return out
+  return result
 }
 
-var oitProbeCache = []
-
-// Capability probe: functional, per context, cached. Never throws.
-function oitProbe(gl) {
-  var key = oitDisabledExt().join(',')
-  for(var i = oitProbeCache.length - 1; i >= 0; --i) {
-    var e = oitProbeCache[i]
-    if(e.gl.isContextLost()) oitProbeCache.splice(i, 1)
-    else if(e.gl === gl && e.key === key) return e.result
+//What the context can do. extension(name) returns a WebGL extension or null.
+//caps.reason tells why the passes cannot run, or is null.
+function probe(gl, extension) {
+  var caps = {
+    reason:      null,
+    format:      null,
+    depthFormat: null,
+    anchor:      {float16: false, float32: false},
+    mrt:         false,
+    types:       {float16: 0, float32: gl.FLOAT},
+    minmax:      null,
+    drawBuffers: null
   }
-  var res
-  try {
-    res = oitRunProbe(gl)
-  } catch(err) {
-    res = {ok: false, reason: 'probe-failed', error: String(err && err.message || err)}
-  }
-  oitProbeCache.push({gl: gl, key: key, result: res})
-  return res
-}
-
-function oitRunProbe(gl) {
-  var res = {ok: false, reason: null, accFmt: null, tauFmt: null, anchorOK: {}, mrtOK: false, maxDraw: 1, tests: {}}
   if(typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
-    res.reason = 'webgl2-context'
-    return res
+    caps.reason = 'webgl2-context'
+    return caps
   }
-  var hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
-  if(!hp || !hp.precision) {
-    res.reason = 'no-highp-fragment'
-    return res
+  var highp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
+  if(!highp || !highp.precision) {
+    caps.reason = 'no-highp-fragment'
+    return caps
   }
-  if(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 6) {
-    res.reason = 'few-texture-units'
-    return res
+  if(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < TEXTURES + 2) {
+    caps.reason = 'few-texture-units'
+    return caps
   }
-  var mm = oitExt(gl, 'EXT_blend_minmax')
-  var db = oitExt(gl, 'WEBGL_draw_buffers')
-  if(db) res.maxDraw = Math.min(gl.getParameter(db.MAX_DRAW_BUFFERS_WEBGL), gl.getParameter(db.MAX_COLOR_ATTACHMENTS_WEBGL))
+  var minmax = caps.minmax = extension('EXT_blend_minmax')
+  var drawBuffers = caps.drawBuffers = extension('WEBGL_draw_buffers')
+  var halfTexture = extension('OES_texture_half_float')
+  var halfTarget = extension('EXT_color_buffer_half_float')
+  var floatTexture = extension('OES_texture_float')
+  var floatTarget = extension('WEBGL_color_buffer_float')
+  extension('EXT_float_blend')
 
-  var hTex = oitExt(gl, 'OES_texture_half_float')
-  var hCb = oitExt(gl, 'EXT_color_buffer_half_float')
-  var fTex = oitExt(gl, 'OES_texture_float')
-  var fCb = oitExt(gl, 'WEBGL_color_buffer_float')
-  oitExt(gl, 'EXT_float_blend')
-  var t16 = (hTex && hCb) ? oitTestFormat(gl, hTex.HALF_FLOAT_OES, mm, db) : null
-  var t32 = (fTex && fCb) ? oitTestFormat(gl, gl.FLOAT, mm, db) : null
-  res.tests = {f16: t16, f32: t32}
-  var ok16 = !!(t16 && t16.complete && t16.add)
-  var ok32 = !!(t32 && t32.complete && t32.add && t32.clear)
-  if(ok16) res.hType = hTex.HALF_FLOAT_OES
-  if(ok32) res.fType = gl.FLOAT
-  if(!ok16 && !ok32) {
-    res.reason = (!hTex || !hCb) && (!fTex || !fCb) ? 'no-float-target' :
-      ((t32 && t32.complete && !t32.add) || (t16 && t16.complete && !t16.add)) ? 'no-float-blend' : 'probe-failed'
-    return res
-  }
-  // accumulation (and anchor) in 32 bit floats when they blend, else 16 bit
-  res.accFmt = ok32 ? 'f32' : 'f16'
-  // optical depth is safe in 16 bit floats: use them whenever they work
-  res.tauFmt = ok16 ? 'f16' : 'f32'
-  res.anchorOK.f32 = !!(ok32 && mm && t32.minmax)
-  res.anchorOK.f16 = !!(ok16 && mm && t16.minmax && t16.clear)
-  res.mrtOK = !!(db && ((res.tauFmt === 'f16' ? t16 : t32).mrt))
-  res.ok = true
-  return res
-}
-
-// Optional per-pass GPU timers for measurements (test hook timerLog).
-function oitTimerEnd(gl) {
-  var log = OIT_HOOKS.timerLog
-  if(!log || !log._open) return
-  log._open.ext.endQueryEXT(log._open.ext.TIME_ELAPSED_EXT)
-  log.push(log._open)
-  log._open = null
-}
-
-function oitTimerBegin(gl, label) {
-  var log = OIT_HOOKS.timerLog
-  if(!log) return
-  var ext = gl.getExtension('EXT_disjoint_timer_query')
-  if(!ext) return
-  oitTimerEnd(gl)
-  var q = ext.createQueryEXT()
-  ext.beginQueryEXT(ext.TIME_ELAPSED_EXT, q)
-  log._open = {label: label, q: q, ext: ext}
-}
-
-function oitBytesPerPixel(fmt) {
-  return fmt === 'f32' ? 16 : 8
-}
-
-function oitFreeTargets(gl, T) {
-  if(!T) return
-  var i
-  if(T.anchorFbo) gl.deleteFramebuffer(T.anchorFbo)
-  if(T.anchorTex) gl.deleteTexture(T.anchorTex)
-  for(i = 0; i < T.tauFbo.length; ++i) gl.deleteFramebuffer(T.tauFbo[i])
-  for(i = 0; i < T.tauTex.length; ++i) gl.deleteTexture(T.tauTex[i])
-  gl.deleteFramebuffer(T.accFbo)
-  if(!T.accShared) gl.deleteTexture(T.accTex)
-  if(T.depthRB) gl.deleteRenderbuffer(T.depthRB)
-}
-
-// Allocates the render targets for one configuration; throws on failure.
-function oitAllocTargets(gl, caps, cfg, w, h, accum) {
-  var T = {accShared: false, w: w, h: h, reusedBytes: 0, anchorFbo: null, anchorTex: null, tauFbo: [], tauTex: [], accFbo: null, accTex: null, depthRB: null, bytes: 0}
-  var nT = cfg.K / 4
-  var db = cfg.db
-  var typeOf = function(f) { return f === 'f32' ? caps.fType : caps.hType }
+  var test16 = null
+  var test32 = null
   try {
-    if(OIT_HOOKS.failAlloc) throw new Error('forced allocation failure (test hook)')
-    while(gl.getError() !== gl.NO_ERROR) { /* flush */ }
-    // memory diet: share the depth buffer (and the float colour buffer) of the legacy accumulation FBO,
-    // which exists at full size anyway. Its depth is 16 bit, as in today's pass (only used for occlusion).
-    var sharedDepth = !!(cfg.reuse && accum && (accum.depth || accum._depth_rb))
-    var sharedColour = !!(sharedDepth && accum._colorType === gl.FLOAT && cfg.accFmt === 'f32' && accum.color[0])
-    if(sharedDepth) accum.shape = [w, h]
-    var attachDepth
-    if(sharedDepth) {
-      attachDepth = function() {
-        if(accum.depth) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, accum.depth.handle, 0)
-        else gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, accum._depth_rb)
-      }
-      T.reusedBytes += w * h * 2 + (sharedColour ? w * h * 16 : 0)
-    } else {
-      T.depthRB = gl.createRenderbuffer()
-      gl.bindRenderbuffer(gl.RENDERBUFFER, T.depthRB)
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, w, h)
-      attachDepth = function() {
-        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, T.depthRB)
-      }
-      T.bytes += w * h * 4
+    if(halfTexture && halfTarget) {
+      caps.types.float16 = halfTexture.HALF_FLOAT_OES
+      test16 = testFormat(gl, halfTexture.HALF_FLOAT_OES, minmax, drawBuffers)
     }
-    var check = function(what) {
-      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('incomplete ' + what)
+    if(floatTexture && floatTarget) {
+      test32 = testFormat(gl, gl.FLOAT, minmax, drawBuffers)
     }
-    if(cfg.anchored) {
-      T.anchorTex = oitMakeTex(gl, w, h, typeOf(cfg.anchorFmt))
-      T.anchorFbo = gl.createFramebuffer()
-      gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.anchorTex, 0)
-      attachDepth()
-      check('anchor')
-      T.bytes += w * h * oitBytesPerPixel(cfg.anchorFmt)
-    }
-    for(var t = 0; t < nT; ++t) {
-      T.tauTex.push(oitMakeTex(gl, w, h, typeOf(cfg.tauFmt)))
-      T.bytes += w * h * oitBytesPerPixel(cfg.tauFmt)
-    }
-    if(cfg.mrt) {
-      var f = gl.createFramebuffer()
-      T.tauFbo.push(f)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, f)
-      for(t = 0; t < nT; ++t) {
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, db.COLOR_ATTACHMENT0_WEBGL + t, gl.TEXTURE_2D, T.tauTex[t], 0)
-      }
-      attachDepth()
-      check('tau (mrt)')
-    } else {
-      for(t = 0; t < nT; ++t) {
-        var f2 = gl.createFramebuffer()
-        T.tauFbo.push(f2)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, f2)
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.tauTex[t], 0)
-        attachDepth()
-        check('tau')
-      }
-    }
-    if(sharedColour) {
-      T.accTex = accum.color[0].handle
-      T.accShared = true
-    } else {
-      T.accTex = oitMakeTex(gl, w, h, typeOf(cfg.accFmt))
-      T.bytes += w * h * oitBytesPerPixel(cfg.accFmt)
-    }
-    T.accFbo = gl.createFramebuffer()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.accTex, 0)
-    attachDepth()
-    check('accumulation')
-    if(sharedDepth) {
-      // the accumulation FBO may reallocate its attachments: re-attach when the handles change
-      var handles = function() { return [accum.depth ? accum.depth.handle : accum._depth_rb, accum.color[0].handle] }
-      var seen = handles()
-      T.resync = function() {
-        accum.shape = [w, h]
-        var now = handles()
-        if(now[0] === seen[0] && now[1] === seen[1]) return
-        seen = now
-        var fbos = T.tauFbo.concat([T.accFbo])
-        if(T.anchorFbo) fbos.push(T.anchorFbo)
-        for(var i = 0; i < fbos.length; ++i) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, fbos[i])
-          attachDepth()
-        }
-        if(sharedColour) {
-          T.accTex = now[1]
-          gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
-          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, now[1], 0)
-        }
-      }
-    }
-    if(gl.getError() !== gl.NO_ERROR) throw new Error('gl error while allocating')
   } catch(e) {
-    oitFreeTargets(gl, T)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    throw e
+    caps.reason = 'probe-failed'
+    return caps
   }
+  var ok16 = !!(test16 && test16.add)
+  var ok32 = !!(test32 && test32.add && test32.clear)
+  if(!ok16 && !ok32) {
+    var complete = (test16 && test16.complete) || (test32 && test32.complete)
+    caps.reason = complete ? 'no-float-blend' : 'no-float-target'
+    return caps
+  }
+  //The accumulation in 32 bit floats when they blend. The optical depth is safe in 16 bit floats.
+  caps.format = ok32 ? 'float32' : 'float16'
+  caps.depthFormat = ok16 ? 'float16' : 'float32'
+  caps.anchor.float16 = !!(ok16 && test16.min && test16.clear)
+  caps.anchor.float32 = !!(ok32 && test32.min)
+  var maxDraw = drawBuffers ? Math.min(
+    gl.getParameter(drawBuffers.MAX_DRAW_BUFFERS_WEBGL),
+    gl.getParameter(drawBuffers.MAX_COLOR_ATTACHMENTS_WEBGL)) : 1
+  caps.mrt = !!((ok16 ? test16 : test32).mrt && maxDraw >= TEXTURES)
+  return caps
+}
+
+//Render targets
+
+function freeTargets(gl, targets) {
+  var i
+  gl.deleteFramebuffer(targets.anchorFbo)
+  gl.deleteTexture(targets.anchor)
+  for(i=0; i<targets.opticalDepthFbo.length; ++i) {
+    gl.deleteFramebuffer(targets.opticalDepthFbo[i])
+  }
+  for(i=0; i<targets.opticalDepth.length; ++i) {
+    gl.deleteTexture(targets.opticalDepth[i])
+  }
+  gl.deleteFramebuffer(targets.accumulationFbo)
+  if(!targets.shared) {
+    gl.deleteTexture(targets.accumulation)
+  }
+  gl.deleteRenderbuffer(targets.depth)
+}
+
+function unbindTargets(gl) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null)
   gl.bindRenderbuffer(gl.RENDERBUFFER, null)
   gl.bindTexture(gl.TEXTURE_2D, null)
-  return T
 }
 
-function oitCompositeSrc(K) {
-  var s = 'precision highp float;\nuniform sampler2D oitAcc;\nuniform vec2 oitInvSize;\n'
-  var i, nT = K / 4
-  for(i = 0; i < nT; ++i) s += 'uniform sampler2D oitTau' + i + ';\n'
-  s += 'void main() {\n  vec2 uv = gl_FragCoord.xy * oitInvSize;\n  float S = 0.0;\n'
-  for(i = 0; i < nT; ++i) {
-    s += '  vec4 t' + i + ' = texture2D(oitTau' + i + ', uv);\n  S += t' + i + '.x + t' + i + '.y + t' + i + '.z + t' + i + '.w;\n'
+//Allocates the render targets of a configuration. All of them share one depth buffer. shared is a texture
+//of this size to accumulate into, or null. Throws on failure.
+function allocTargets(gl, caps, config, width, height, shared) {
+  var drawBuffers = caps.drawBuffers
+  var targets = {
+    width:           width,
+    height:          height,
+    depth:           null,
+    anchor:          null,
+    anchorFbo:       null,
+    opticalDepth:    [],
+    opticalDepthFbo: [],
+    accumulation:    null,
+    accumulationFbo: null,
+    shared:          !!shared,
+    attachments:     []
   }
-  s += '  if(S <= 0.0) discard;\n  float A = 1.0 - exp(-S);\n  vec4 acc = texture2D(oitAcc, uv);\n'
-  s += '  gl_FragColor = vec4(acc.rgb / max(acc.a, 1e-30) * A, A);\n}\n'
-  return s
+  function framebuffer(texture) {
+    var fbo = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, targets.depth)
+    return fbo
+  }
+  function check() {
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('gl-plot3d: incomplete framebuffer')
+    }
+  }
+  var i
+  try {
+    flushErrors(gl)
+    targets.depth = gl.createRenderbuffer()
+    gl.bindRenderbuffer(gl.RENDERBUFFER, targets.depth)
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height)
+
+    if(config.anchored) {
+      targets.anchor = makeTexture(gl, width, height, caps.types[config.anchorFormat])
+      targets.anchorFbo = framebuffer(targets.anchor)
+      check()
+    }
+
+    for(i=0; i<TEXTURES; ++i) {
+      targets.opticalDepth.push(makeTexture(gl, width, height, caps.types[config.depthFormat]))
+    }
+    if(config.mrt) {
+      targets.opticalDepthFbo.push(framebuffer(targets.opticalDepth[0]))
+      targets.attachments.push(drawBuffers.COLOR_ATTACHMENT0_WEBGL)
+      for(i=1; i<TEXTURES; ++i) {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, drawBuffers.COLOR_ATTACHMENT0_WEBGL + i, gl.TEXTURE_2D, targets.opticalDepth[i], 0)
+        targets.attachments.push(drawBuffers.COLOR_ATTACHMENT0_WEBGL + i)
+      }
+      check()
+    } else {
+      for(i=0; i<TEXTURES; ++i) {
+        targets.opticalDepthFbo.push(framebuffer(targets.opticalDepth[i]))
+        check()
+      }
+    }
+
+    targets.accumulation = shared || makeTexture(gl, width, height, caps.types[config.format])
+    targets.accumulationFbo = framebuffer(targets.accumulation)
+    check()
+
+    if(gl.getError() !== gl.NO_ERROR) {
+      throw new Error('gl-plot3d: cannot allocate render targets')
+    }
+  } catch(e) {
+    freeTargets(gl, targets)
+    unbindTargets(gl)
+    throw e
+  }
+  unbindTargets(gl)
+  return targets
 }
 
-// Depth (distance along the view direction) range of the transparent data's bounding boxes.
-function oitDepthExtent(objs, cp, sceneBounds) {
-  var m = cp.model, v = cp.view
-  var mn = Infinity, mx = -Infinity
-  for(var i = 0; i < objs.length; ++i) {
-    var b = objs[i].bounds
-    if(!b) continue
-    var lo = [0, 0, 0], hi = [0, 0, 0]
-    var useScene = objs[i].projectHasAlpha
-    for(var j = 0; j < 3; ++j) {
-      lo[j] = useScene ? sceneBounds[0][j] : Math.max(b[0][j], sceneBounds[0][j])
-      hi[j] = useScene ? sceneBounds[1][j] : Math.min(b[1][j], sceneBounds[1][j])
+//Depth extent
+
+var LO = [0, 0, 0]
+var HI = [0, 0, 0]
+
+//Writes the range of the distance along the view direction of the bounding boxes of the objects, clipped
+//to the bounds of the scene, into out as [min, 1 / (max - min)]
+function depthExtent(out, objects, camera, bounds) {
+  var m = camera.model
+  var v = camera.view
+  var min = Infinity
+  var max = -Infinity
+  for(var i=0; i<objects.length; ++i) {
+    var b = objects[i].bounds
+    if(!b) {
+      continue
     }
-    if(lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2]) continue
-    for(var c = 0; c < 8; ++c) {
-      var x = (c & 1) ? hi[0] : lo[0]
-      var y = (c & 2) ? hi[1] : lo[1]
-      var z = (c & 4) ? hi[2] : lo[2]
-      var wx = m[0] * x + m[4] * y + m[8] * z + m[12]
-      var wy = m[1] * x + m[5] * y + m[9] * z + m[13]
+    //An object that projects onto the axes draws up to the bounds of the scene
+    var project = objects[i].projectHasAlpha
+    for(var j=0; j<3; ++j) {
+      LO[j] = project ? bounds[0][j] : Math.max(b[0][j], bounds[0][j])
+      HI[j] = project ? bounds[1][j] : Math.min(b[1][j], bounds[1][j])
+    }
+    if(LO[0] > HI[0] || LO[1] > HI[1] || LO[2] > HI[2]) {
+      continue
+    }
+    for(var c=0; c<8; ++c) {
+      var x = (c & 1) ? HI[0] : LO[0]
+      var y = (c & 2) ? HI[1] : LO[1]
+      var z = (c & 4) ? HI[2] : LO[2]
+      var wx = m[0] * x + m[4] * y + m[8]  * z + m[12]
+      var wy = m[1] * x + m[5] * y + m[9]  * z + m[13]
       var wz = m[2] * x + m[6] * y + m[10] * z + m[14]
       var ww = m[3] * x + m[7] * y + m[11] * z + m[15]
       var d = -(v[2] * wx + v[6] * wy + v[10] * wz + v[14] * ww)
-      if(d < mn) mn = d
-      if(d > mx) mx = d
+      min = Math.min(min, d)
+      max = Math.max(max, d)
     }
   }
-  if(!(mn <= mx)) { mn = 0; mx = 1 }
-  var range = Math.max(mx - mn, 1e-6)
-  return {min: mn, inv: 1 / range}
+  if(!(min <= max)) {
+    min = 0
+    max = 1
+  }
+  out[0] = min
+  out[1] = 1 / Math.max(max - min, 1e-6)
 }
 
-module.exports = {
-  OIT_VARIANTS: OIT_VARIANTS,
-  loadHooks: oitLoadHooks,
-  hooks: function() { return OIT_HOOKS },
-  ext: oitExt,
-  probe: oitProbe,
-  probeCache: oitProbeCache,
-  freeTargets: oitFreeTargets,
-  allocTargets: oitAllocTargets,
-  compositeSrc: oitCompositeSrc,
-  depthExtent: oitDepthExtent,
-  timerBegin: oitTimerBegin,
-  timerEnd: oitTimerEnd,
-  VERT: OIT_VERT,
-  createGLShader: createGLShader
+//The passes of one scene
+
+function createOIT(gl) {
+  var mode       = 'off'
+  var disabled   = []
+  var maxBytes   = Infinity
+  var caps       = null      //the result of the probe
+  var config     = null      //what the passes use, or null if the context cannot run them
+  var targets    = null
+  var composite  = null
+  var failReason = null      //why there are no targets of the size failWidth x failHeight
+  var failWidth  = 0
+  var failHeight = 0
+  var next       = {}
+
+  //What an object gets in drawOIT(camera, context)
+  var context = {
+    pass:             0,
+    nodes:            NODES,
+    anchored:         false,
+    mrt:              false,
+    group:            0,
+    depthMap:         [0, 1],
+    invSize:          [1, 1],
+    anchorUnit:       0,
+    opticalDepthUnit: 1
+  }
+
+  var oit = {
+    status:   null,
+    onstatus: null
+  }
+
+  function extension(name) {
+    return disabled.indexOf(name) >= 0 ? null : gl.getExtension(name)
+  }
+
+  function release() {
+    if(targets) {
+      if(!gl.isContextLost()) {
+        freeTargets(gl, targets)
+      }
+      targets = null
+    }
+  }
+
+  //Sets the status, and calls onstatus if a field changed
+  function report(active, reason, mixed) {
+    next.active   = active
+    next.reason   = reason
+    next.anchored = active && config.anchored
+    next.mrt      = active && config.mrt
+    next.nodes    = active ? NODES : 0
+    next.passes   = active ? (config.anchored ? 1 : 0) + (config.mrt ? 1 : TEXTURES) + 1 : 0
+    next.format   = active ? config.format : null
+    next.mixed    = mixed
+    next.bytes    = active ? targetBytes(config, targets.width, targets.height, targets.shared) : 0
+    var changed = !oit.status
+    var i
+    for(i=0; i<STATUS_KEYS.length && !changed; ++i) {
+      changed = next[STATUS_KEYS[i]] !== oit.status[STATUS_KEYS[i]]
+    }
+    if(changed) {
+      var status = {}
+      for(i=0; i<STATUS_KEYS.length; ++i) {
+        status[STATUS_KEYS[i]] = next[STATUS_KEYS[i]]
+      }
+      oit.status = status
+      if(oit.onstatus) {
+        oit.onstatus(status)
+      }
+    }
+    return active
+  }
+
+  function inactive(reason, mixed) {
+    release()
+    return report(false, mode === 'auto' ? reason : 'off', mixed)
+  }
+
+  //The probe and the allocation leave state behind: put back the state of the opaque pass
+  function restoreState(width, height) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, width, height)
+    gl.disable(gl.BLEND)
+    gl.blendEquation(gl.FUNC_ADD)
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(true)
+    gl.enable(gl.DEPTH_TEST)
+    gl.depthFunc(gl.LEQUAL)
+    gl.disable(gl.CULL_FACE)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+  }
+
+  function choose() {
+    caps = probe(gl, extension)
+    if(caps.reason) {
+      return
+    }
+    //The anchor in 16 bit floats if they take MIN blending, to save memory
+    var anchorFormat = caps.anchor.float16 ? 'float16' : caps.format
+    config = {
+      format:       caps.format,
+      depthFormat:  caps.depthFormat,
+      anchorFormat: anchorFormat,
+      anchored:     caps.anchor[anchorFormat],
+      mrt:          caps.mrt
+    }
+  }
+
+  //Returns the reason if the targets of this size cannot be made
+  function allocate(width, height, shared) {
+    if(targetBytes(config, width, height, !!shared) > maxBytes) {
+      return 'over-budget'
+    }
+    try {
+      targets = allocTargets(gl, caps, config, width, height, shared)
+    } catch(e) {
+      //Once more with one target for each optical depth pass
+      if(config.mrt) {
+        config.mrt = false
+        try {
+          targets = allocTargets(gl, caps, config, width, height, shared)
+        } catch(e2) {
+        }
+      }
+    }
+    return targets ? null : 'alloc-failed'
+  }
+
+  //mode is 'auto' or 'off'. options.disableExtensions lists WebGL extensions that the passes must not use.
+  //options.maxBytes is the most that the render targets may take.
+  oit.configure = function(nextMode, options) {
+    options = options || {}
+    release()
+    mode       = nextMode === 'auto' ? 'auto' : 'off'
+    disabled   = options.disableExtensions || []
+    maxBytes   = options.maxBytes >= 0 ? options.maxBytes : Infinity
+    caps       = null
+    config     = null
+    failReason = null
+  }
+
+  //Call in a frame in which no object draws through the passes
+  oit.idle = function(reason, mixed) {
+    return inactive(reason, !!mixed)
+  }
+
+  //Gets the render targets of this size ready. Returns true if the passes can draw.
+  //mixed tells that other transparent objects draw in the same frame. color is a gl-texture2d of this size
+  //that the scene has anyway, or null: a float texture serves as the accumulation target, which saves one.
+  //The passes clear it.
+  oit.prepare = function(width, height, mixed, color) {
+    if(mode !== 'auto') {
+      return inactive('off', mixed)
+    }
+    if(!caps) {
+      choose()
+      restoreState(width, height)
+    }
+    if(!config) {
+      return inactive(caps.reason, mixed)
+    }
+    var shared = color && color.type === gl.FLOAT && config.format === 'float32' ? color.handle : null
+    if(targets && (targets.width !== width || targets.height !== height || targets.shared !== !!shared)) {
+      release()
+    }
+    if(targets && shared && targets.accumulation !== shared) {
+      //The scene made its texture anew
+      targets.accumulation = shared
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.accumulationFbo)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shared, 0)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    }
+    if(!targets) {
+      if(!failReason || failWidth !== width || failHeight !== height) {
+        failReason = allocate(width, height, shared)
+        failWidth  = width
+        failHeight = height
+        restoreState(width, height)
+      }
+      if(failReason) {
+        return inactive(failReason, mixed)
+      }
+    }
+    return report(true, null, mixed)
+  }
+
+  function drawObjects(objects, camera) {
+    for(var i=0; i<objects.length; ++i) {
+      objects[i].drawOIT(camera, context)
+    }
+  }
+
+  //The depth of the opaque objects, into the depth buffer that all targets share
+  function depthPass(drawOpaque) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targets.accumulationFbo)
+    gl.enable(gl.DEPTH_TEST)
+    gl.disable(gl.BLEND)
+    gl.colorMask(false, false, false, false)
+    gl.depthMask(true)
+    gl.depthFunc(gl.LESS)
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    drawOpaque()
+  }
+
+  //The nearest transparent depth of each pixel
+  function anchorPass(objects, camera) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targets.anchorFbo)
+    gl.clearColor(1000, 1000, 1000, 1000)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.blendEquation(caps.minmax.MIN_EXT)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    context.pass = 0
+    drawObjects(objects, camera)
+    gl.blendEquation(gl.FUNC_ADD)
+  }
+
+  //The optical depth of each fragment, split between the two nodes next to its depth
+  function opticalDepthPass(objects, camera) {
+    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.clearColor(0, 0, 0, 0)
+    if(config.anchored) {
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, targets.anchor)
+    }
+    context.pass = 1
+    if(config.mrt) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.opticalDepthFbo[0])
+      caps.drawBuffers.drawBuffersWEBGL(targets.attachments)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      drawObjects(objects, camera)
+    } else {
+      for(var i=0; i<TEXTURES; ++i) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targets.opticalDepthFbo[i])
+        gl.clear(gl.COLOR_BUFFER_BIT)
+        context.group = i
+        drawObjects(objects, camera)
+      }
+      context.group = 0
+    }
+  }
+
+  //The color of each fragment, weighted by the transmittance in front of it
+  function colorPass(objects, camera) {
+    for(var i=0; i<TEXTURES; ++i) {
+      gl.activeTexture(gl.TEXTURE1 + i)
+      gl.bindTexture(gl.TEXTURE_2D, targets.opticalDepth[i])
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targets.accumulationFbo)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    context.pass = 2
+    drawObjects(objects, camera)
+  }
+
+  //Over the frame: the weighted mean color with the coverage of all fragments
+  function compositePass() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.disable(gl.DEPTH_TEST)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    if(!composite) {
+      composite = createShader(gl, vertSrc, compositeSrc, null, ATTRIBUTES)
+    }
+    composite.bind()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, targets.accumulation)
+    composite.uniforms.accumulation  = 0
+    composite.uniforms.opticalDepth0 = 1
+    composite.uniforms.opticalDepth1 = 2
+    composite.uniforms.opticalDepth2 = 3
+    composite.uniforms.opticalDepth3 = 4
+    composite.uniforms.invSize       = context.invSize
+    drawTriangle(gl)
+
+    for(var i=TEXTURES; i>=0; --i) {
+      gl.activeTexture(gl.TEXTURE0 + i)
+      gl.bindTexture(gl.TEXTURE_2D, null)
+    }
+    gl.disable(gl.BLEND)
+  }
+
+  //Draws the objects, which all have drawOIT, over the frame. Call after prepare returned true.
+  //drawOpaque() draws what hides them. camera is {model, view, projection}.
+  oit.render = function(objects, drawOpaque, camera, bounds, width, height) {
+    context.anchored = config.anchored
+    context.mrt = config.mrt
+    context.invSize[0] = 1 / width
+    context.invSize[1] = 1 / height
+    depthExtent(context.depthMap, objects, camera, bounds)
+
+    gl.viewport(0, 0, width, height)
+    depthPass(drawOpaque)
+
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(false)
+    gl.enable(gl.BLEND)
+    if(config.anchored) {
+      anchorPass(objects, camera)
+    }
+    opticalDepthPass(objects, camera)
+    colorPass(objects, camera)
+    compositePass()
+  }
+
+  oit.dispose = function() {
+    release()
+    if(composite) {
+      composite.dispose()
+      composite = null
+    }
+  }
+
+  inactive('off', false)
+
+  return oit
 }
 
 
@@ -19182,7 +19479,7 @@ var mouseChange  = __webpack_require__(351)
 var perspective  = __webpack_require__(4772)
 var ortho        = __webpack_require__(4040)
 var createShader = __webpack_require__(799)
-var oit          = __webpack_require__(2971)
+var createOIT    = __webpack_require__(2971)
 var isMobile = __webpack_require__(2431)({ tablet: true, featureDetect: true })
 
 module.exports = {
@@ -19234,7 +19531,6 @@ function defaultBool(x) {
 }
 
 function createScene(options) {
-  oit.loadHooks()
   options = options || {}
   options.camera = options.camera || {}
 
@@ -19279,6 +19575,10 @@ function createScene(options) {
     })
 
   var accumShader = createShader(gl)
+
+  //Order independent transparency
+  var oit = createOIT(gl)
+  var oitObjects = []
 
   var isOrtho =
     (options.cameraObject && options.cameraObject._ortho === true) ||
@@ -19360,6 +19660,7 @@ function createScene(options) {
     onselect:     options.onselect || null,
     onrender:     options.onrender || null,
     onclick:      options.onclick  || null,
+    onoitstatus:  options.onoitstatus || null,
     cameraParams: cameraParams,
     oncontextloss: null,
     mouseListener: null,
@@ -19405,6 +19706,30 @@ function createScene(options) {
   }
 
   var pickShape = [ (gl.drawingBufferWidth/scene.pixelRatio)|0, (gl.drawingBufferHeight/scene.pixelRatio)|0 ]
+
+  oit.onstatus = function(status) {
+    if(scene.onoitstatus) {
+      scene.onoitstatus(status)
+    }
+  }
+
+  scene.setOIT = function(mode, options) {
+    if(scene._stopped) {
+      return
+    }
+    oit.configure(mode, options)
+    dirty = true
+  }
+
+  scene.getOITStatus = function() {
+    return oit.status
+  }
+
+  if(typeof options.oit === 'string') {
+    oit.configure(options.oit)
+  } else if(options.oit) {
+    oit.configure(options.oit.mode, options.oit)
+  }
 
   function resizeListener() {
     if(scene._stopped) {
@@ -19538,8 +19863,7 @@ function createScene(options) {
     }
 
     //Clean up buffers
-    oitRelease()
-    if(oitState.composite) oitState.composite.shader.dispose()
+    oit.dispose()
     accumBuffer.dispose()
     for(var i=0; i<pickBuffers.length; ++i) {
       pickBuffers[i].dispose()
@@ -19694,302 +20018,17 @@ function createScene(options) {
 
   var prevBounds = [nBounds[0].slice(), nBounds[1].slice()]
 
-  // ---- order independent transparency: state, status and rendering (see oitProbe and friends above) ----
-  var oitState = {
-    mode: 'off',       // requested: 'off' | 'auto'
-    cfg: null,         // chosen configuration, or null (legacy)
-    reason: null,
-    targets: null,
-    composite: null,
-    statusKey: ''
-  }
-
-  var OIT_NONE = {mode: 'none', variant: null, tier: 4, reason: 'no-transparent', format: null, mrt: false, nodes: 0, passes: 1, mixed: false, targetBytes: 0}
-  scene.oit = OIT_NONE
-  scene.onoitstatus = null
-
-  scene.getOITStatus = function() {
-    return scene.oit
-  }
-
-  function oitSetStatus(st) {
-    var key = JSON.stringify(st)
-    scene.oit = st
-    if(key !== oitState.statusKey) {
-      oitState.statusKey = key
-      if(typeof scene.onoitstatus === 'function') {
-        try { scene.onoitstatus(st) } catch(e) { /* a listener must not break rendering */ }
-      }
-    }
-  }
-
-  function oitRelease() {
-    if(oitState.targets) {
-      if(!scene.contextLost) oit.freeTargets(gl, oitState.targets)
-      oitState.targets = null
-    }
-  }
-
-  // mode: 'off' | 'auto'
-  scene.setOIT = function(mode) {
-    oit.loadHooks()
-    oitRelease()
-    oitState.cfg = null
-    oitState.reason = null
-    oitState.mode = mode || 'off'
-    oitState.failedSize = null
-    dirty = true
-  }
-
-  // forget the cached probe and configuration (used after changing the test hooks)
-  scene.resetOIT = function() {
-    oit.loadHooks()
-    oitRelease()
-    for(var i = oit.probeCache.length - 1; i >= 0; --i) {
-      if(oit.probeCache[i].gl === gl) oit.probeCache.splice(i, 1)
-    }
-    oitState.cfg = null
-    oitState.failedSize = null
-    dirty = true
-  }
-
-  // Decide the configuration for the requested mode and the probed capabilities.
-  function oitConfigure() {
-    var caps = oit.probe(gl)
-    if(!caps.ok) return {cfg: null, reason: caps.reason}
-    var name = oit.hooks().variant || 'D16'
-    var v = oit.OIT_VARIANTS[name] || oit.OIT_VARIANTS.D16
-    var cfg = {variant: name, K: v.K, anchored: v.anchored, accFmt: caps.accFmt, tauFmt: caps.tauFmt, caps: caps, notes: []}
-    cfg.mm = oit.ext(gl, 'EXT_blend_minmax')
-    cfg.db = oit.ext(gl, 'WEBGL_draw_buffers')
-    // anchor in 16 bit floats unless asked otherwise (memory); test hook anchorF32
-    cfg.anchorFmt = oit.hooks().anchorF32 ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
-    cfg.reuse = !oit.hooks().noReuse
-    if(cfg.anchored && !caps.anchorOK[cfg.anchorFmt]) {
-      cfg.anchored = false
-      cfg.notes.push('no-minmax-anchor')
-      cfg.variant = 'D2-' + cfg.K
-    }
-    cfg.mrt = !!(caps.mrtOK && cfg.db && caps.maxDraw >= cfg.K / 4)
-    cfg.tier = !cfg.mrt ? 3 : (cfg.accFmt === 'f32' ? 1 : 2)
-    var nT = cfg.K / 4
-    cfg.passes = (cfg.anchored ? 1 : 0) + (cfg.mrt ? 1 : nT) + 1
-    return {cfg: cfg, reason: cfg.notes.length ? cfg.notes.join(',') : null}
-  }
-
-  var OIT_LEGACY = function(reason, mixed) {
-    return {mode: 'legacy', variant: null, tier: 4, reason: reason, format: null, mrt: false, nodes: 0, passes: 1, mixed: !!mixed, targetBytes: 0}
-  }
-
-  // Returns true if this frame's transparent OIT objects should use the OIT passes.
-  function oitPrepare(width, height) {
-    if(oitState.mode === 'off') {
-      oitSetStatus(OIT_LEGACY('off'))
-      return false
-    }
-    if(!oitState.cfg && !oitState.reason) {
-      var c = oitConfigure()
-      oitState.cfg = c.cfg
-      oitState.reason = c.reason
-      // the probe leaves GL state behind; put the opaque pass state back
-      oitRestoreState(width, height)
-    }
-    var cfg = oitState.cfg
-    if(!cfg) {
-      oitSetStatus(OIT_LEGACY(oitState.reason))
-      return false
-    }
-    var T = oitState.targets
-    var sizeKey = width + 'x' + height
-    if(!T && oitState.failedSize === sizeKey) {
-      oitSetStatus(OIT_LEGACY('alloc-failed'))
-      return false
-    }
-    if(!T || T.w !== width || T.h !== height) {
-      oitRelease()
-      try {
-        oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
-      } catch(e) {
-        // no MRT, then give up for this size
-        if(cfg.mrt) {
-          cfg.mrt = false
-          cfg.tier = 3
-          cfg.passes = (cfg.anchored ? 1 : 0) + cfg.K / 4 + 1
-          cfg.notes.push('mrt-alloc-failed')
-          try {
-            oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
-          } catch(e2) {
-            oitState.targets = null
-          }
-        }
-        if(!oitState.targets) {
-          oitRestoreState(width, height)
-          oitState.failedSize = sizeKey
-          oitSetStatus(OIT_LEGACY('alloc-failed'))
-          return false
-        }
-      }
-      oitRestoreState(width, height)
-      if(cfg.accFmt && !cfg.formatStr) {
-        cfg.formatStr = 'acc=' + cfg.accFmt + ',tau=' + cfg.tauFmt + (cfg.anchored ? ',anchor=' + cfg.anchorFmt : '') + (cfg.reuse ? ',shared=accumBuffer' : '')
-      }
-    }
-    oitSetStatus({
-      mode: cfg.anchored ? 'D' : 'D2',
-      variant: cfg.variant,
-      tier: cfg.tier,
-      reason: cfg.notes.length ? cfg.notes.join(',') : null,
-      format: cfg.formatStr,
-      mrt: cfg.mrt,
-      nodes: cfg.K,
-      passes: cfg.passes,
-      mixed: !!oitState.mixed,
-      targetBytes: oitState.targets.bytes,
-      reusedBytes: oitState.targets.reusedBytes
-    })
-    return true
-  }
-
-  function oitRestoreState(width, height) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.viewport(0, 0, width, height)
-    gl.disable(gl.BLEND)
-    gl.blendEquation(gl.FUNC_ADD)
-    gl.colorMask(true, true, true, true)
-    gl.depthMask(true)
-    gl.enable(gl.DEPTH_TEST)
-    gl.depthFunc(gl.LEQUAL)
-    gl.disable(gl.CULL_FACE)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-  }
-
-  function oitDrawObjs(objs, ctx) {
-    for(var i = 0; i < objs.length; ++i) {
-      objs[i].drawOIT(cameraParams, ctx)
-    }
-  }
-
-  function renderOIT(objs, width, height) {
-    var cfg = oitState.cfg
-    var T = oitState.targets
-    var db = cfg.db
-    var nT = cfg.K / 4
-    var t
-    var ext = oit.depthExtent(objs, cameraParams, scene.bounds)
-    var ctx = {
-      pass: 0, K: cfg.K, anchored: cfg.anchored, mrt: cfg.mrt, group: 0,
-      map: [ext.min, ext.inv], invSize: [1 / width, 1 / height],
-      anchorUnit: 0, tauUnit: 1
-    }
-    var depthFbo = cfg.anchored ? T.anchorFbo : T.tauFbo[0]
-    if(T.resync) T.resync()
-
-    gl.viewport(0, 0, width, height)
-
-    oit.timerBegin(gl, 'depth')
-    //1. depth of the opaque objects (as the legacy pre-pass does), into the shared depth buffer
-    gl.bindFramebuffer(gl.FRAMEBUFFER, depthFbo)
-    gl.enable(gl.DEPTH_TEST)
-    gl.disable(gl.BLEND)
-    gl.colorMask(false, false, false, false)
-    gl.depthMask(true)
-    gl.depthFunc(gl.LESS)
-    gl.clear(gl.DEPTH_BUFFER_BIT)
+  //Draws what hides the transparent objects
+  function drawOpaque() {
     if(axes.enable && axes.isTransparent()) {
       axes.drawTransparent(cameraParams)
     }
-    for(var i = 0; i < numObjsNow(); ++i) {
-      var o = objects[i]
-      if(o.isOpaque && o.isOpaque()) o.draw(cameraParams)
-    }
-
-    gl.colorMask(true, true, true, true)
-    gl.depthMask(false)
-    gl.enable(gl.BLEND)
-
-    //2. anchor: nearest transparent depth per pixel (MIN blending)
-    oit.timerBegin(gl, 'anchor')
-    if(cfg.anchored) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
-      gl.clearColor(1000, 1000, 1000, 1000)
-      gl.clear(gl.COLOR_BUFFER_BIT)
-      gl.blendEquation(cfg.mm.MIN_EXT)
-      gl.blendFunc(gl.ONE, gl.ONE)
-      ctx.pass = 0
-      oitDrawObjs(objs, ctx)
-      gl.blendEquation(gl.FUNC_ADD)
-    }
-
-    //3. optical depth tau = -ln(1-alpha), tent-splatted into K nodes
-    oit.timerBegin(gl, 'tau')
-    gl.blendFunc(gl.ONE, gl.ONE)
-    gl.clearColor(0, 0, 0, 0)
-    if(cfg.anchored) {
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, T.anchorTex)
-    }
-    ctx.pass = 1
-    if(cfg.mrt) {
-      var list = []
-      for(t = 0; t < nT; ++t) list.push(db.COLOR_ATTACHMENT0_WEBGL + t)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[0])
-      db.drawBuffersWEBGL(list)
-      gl.clear(gl.COLOR_BUFFER_BIT)
-      oitDrawObjs(objs, ctx)
-    } else {
-      for(t = 0; t < nT; ++t) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[t])
-        gl.clear(gl.COLOR_BUFFER_BIT)
-        ctx.group = t
-        oitDrawObjs(objs, ctx)
-      }
-      ctx.group = 0
-    }
-
-    //4. colour weighted by the transmittance in front of each fragment, accumulated
-    oit.timerBegin(gl, 'colour')
-    for(t = 0; t < nT; ++t) {
-      gl.activeTexture(gl.TEXTURE1 + t)
-      gl.bindTexture(gl.TEXTURE_2D, T.tauTex[t])
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    ctx.pass = 2
-    oitDrawObjs(objs, ctx)
-
-    //5. composite over the screen: normalise, apply the exact coverage 1 - exp(-sum tau)
-    oit.timerBegin(gl, 'composite')
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.disable(gl.DEPTH_TEST)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-    if(!oitState.composite || oitState.composite.K !== cfg.K) {
-      if(oitState.composite) oitState.composite.shader.dispose()
-      oitState.composite = {
-        K: cfg.K,
-        shader: oit.createGLShader(gl, oit.VERT, oit.compositeSrc(cfg.K), null, [{name: 'position', type: 'vec2'}])
+    for(var i=0; i<objects.length; ++i) {
+      var obj = objects[i]
+      if(obj.isOpaque && obj.isOpaque()) {
+        obj.draw(cameraParams)
       }
     }
-    var cs = oitState.composite.shader
-    cs.bind()
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, T.accTex)
-    cs.uniforms.oitAcc = 0
-    cs.uniforms.oitInvSize = ctx.invSize
-    for(t = 0; t < nT; ++t) cs.uniforms['oitTau' + t] = 1 + t
-    drawTriangle(gl)
-
-    for(t = nT; t >= 0; --t) {
-      gl.activeTexture(gl.TEXTURE0 + t)
-      gl.bindTexture(gl.TEXTURE_2D, null)
-    }
-    gl.activeTexture(gl.TEXTURE0)
-    gl.disable(gl.BLEND)
-    oit.timerEnd(gl)
-  }
-
-  function numObjsNow() {
-    return objects.length
   }
 
   function redraw() {
@@ -20182,90 +20221,88 @@ function createScene(options) {
     }
 
     if(hasTransparent) {
-      // objects that can draw order independently are split off
-      var oitObjs = []
-      var legacyObjs = false
+      //Objects with drawOIT take the order independent passes, the others the accumulation pass
+      var accumulate = axes.isTransparent()
+      oitObjects.length = 0
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
         if(obj.isTransparent && obj.isTransparent()) {
           if(obj.drawOIT) {
-            oitObjs.push(obj)
+            oitObjects.push(obj)
           } else {
-            legacyObjs = true
+            accumulate = true
           }
         }
       }
-      var oitUse = false
-      oitState.mixed = legacyObjs || axes.isTransparent()
-      if(oitObjs.length > 0) {
-        oitUse = oitPrepare(width, height)
+      var oitActive = false
+      if(oitObjects.length > 0) {
+        //The passes accumulate into the color texture of the accumulation buffer if it holds floats
+        accumBuffer.shape = viewShape
+        oitActive = oit.prepare(width, height, accumulate, accumBuffer.color[0])
       } else {
-        oitSetStatus(OIT_LEGACY(oitState.mode === 'off' ? 'off' : 'no-oit-objects'))
+        oit.idle('no-oit-objects', accumulate)
       }
 
-      if(!oitUse || legacyObjs || axes.isTransparent()) {
-      //Render transparent pass
-      accumBuffer.shape = viewShape
-      accumBuffer.bind()
-      gl.clear(gl.DEPTH_BUFFER_BIT)
-      gl.colorMask(false, false, false, false)
-      gl.depthMask(true)
-      gl.depthFunc(gl.LESS)
+      if(accumulate || !oitActive) {
+        //Render transparent pass
+        accumBuffer.shape = viewShape
+        accumBuffer.bind()
+        gl.clear(gl.DEPTH_BUFFER_BIT)
+        gl.colorMask(false, false, false, false)
+        gl.depthMask(true)
+        gl.depthFunc(gl.LESS)
 
-      //Render forward facing objects
-      if(axes.enable && axes.isTransparent()) {
-        axes.drawTransparent(cameraParams)
-      }
-      for(var i=0; i<numObjs; ++i) {
-        var obj = objects[i]
-        if(obj.isOpaque && obj.isOpaque()) {
-          obj.draw(cameraParams)
+        //Render forward facing objects
+        if(axes.enable && axes.isTransparent()) {
+          axes.drawTransparent(cameraParams)
         }
-      }
-
-      //Render transparent pass
-      gl.enable(gl.BLEND)
-      gl.blendEquation(gl.FUNC_ADD)
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-      gl.colorMask(true, true, true, true)
-      gl.depthMask(false)
-      gl.clearColor(0,0,0,0)
-      gl.clear(gl.COLOR_BUFFER_BIT)
-
-      if(axes.isTransparent()) {
-        axes.drawTransparent(cameraParams)
-      }
-
-      for(var i=0; i<numObjs; ++i) {
-        var obj = objects[i]
-        if(obj.isTransparent && obj.isTransparent() && !(oitUse && obj.drawOIT)) {
-          obj.drawTransparent(cameraParams)
+        for(var i=0; i<numObjs; ++i) {
+          var obj = objects[i]
+          if(obj.isOpaque && obj.isOpaque()) {
+            obj.draw(cameraParams)
+          }
         }
+
+        //Render transparent pass
+        gl.enable(gl.BLEND)
+        gl.blendEquation(gl.FUNC_ADD)
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        gl.colorMask(true, true, true, true)
+        gl.depthMask(false)
+        gl.clearColor(0,0,0,0)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+
+        if(axes.isTransparent()) {
+          axes.drawTransparent(cameraParams)
+        }
+
+        for(var i=0; i<numObjs; ++i) {
+          var obj = objects[i]
+          if(obj.isTransparent && obj.isTransparent() && !(oitActive && obj.drawOIT)) {
+            obj.drawTransparent(cameraParams)
+          }
+        }
+
+        //Unbind framebuffer
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+
+        //Draw composite pass
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        gl.disable(gl.DEPTH_TEST)
+        accumShader.bind()
+        accumBuffer.color[0].bind(0)
+        accumShader.uniforms.accumBuffer = 0
+        drawTriangle(gl)
+
+        //Turn off blending
+        gl.disable(gl.BLEND)
       }
 
-      //Unbind framebuffer
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-
-      //Draw composite pass
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-      gl.disable(gl.DEPTH_TEST)
-      accumShader.bind()
-      accumBuffer.color[0].bind(0)
-      accumShader.uniforms.accumBuffer = 0
-      drawTriangle(gl)
-
-      //Turn off blending
-      gl.disable(gl.BLEND)
+      if(oitActive) {
+        oit.render(oitObjects, drawOpaque, cameraParams, scene.bounds, width, height)
       }
-
-      if(oitUse) {
-        renderOIT(oitObjs, width, height)
-      } else {
-        oitRelease()
-      }
-    } else if(scene.oit !== OIT_NONE) {
-      oitRelease()
-      oitSetStatus(OIT_NONE)
+    } else {
+      oit.idle('no-transparent')
     }
 
     //Clear dirty flags
@@ -20356,7 +20393,6 @@ function calcCameraParams(scene, isOrtho) {
     }
   }
 }
-
 
 
 /***/ },
@@ -20523,11 +20559,12 @@ function getGlyph(symbol, font, pixelRatio) {
 var createShaderWrapper = __webpack_require__(9405)
 var glslify = __webpack_require__(3236)
 
-var perspectiveVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform vec4 highlightId;\nuniform float highlightScale;\nuniform mat4 model, view, projection;\nuniform vec3 clipBounds[2];\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float scale = 1.0;\n    if(distance(highlightId, id) < 0.0001) {\n      scale = highlightScale;\n    }\n\n    vec4 worldPosition = model * vec4(position, 1);\n    vec4 viewPosition = view * worldPosition;\n    viewPosition = viewPosition / viewPosition.w;\n    vec4 clipPosition = projection * (viewPosition + scale * vec4(glyph.x, -glyph.y, 0, 0));\n\n    gl_Position = clipPosition;\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = position;\n  }\n}"])
-var orthographicVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform mat4 model, view, projection;\nuniform vec2 screenSize;\nuniform vec3 clipBounds[2];\nuniform float highlightScale, pixelRatio;\nuniform vec4 highlightId;\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float scale = pixelRatio;\n    if(distance(highlightId.bgr, id.bgr) < 0.001) {\n      scale *= highlightScale;\n    }\n\n    vec4 worldPosition = model * vec4(position, 1.0);\n    vec4 viewPosition = view * worldPosition;\n    vec4 clipPosition = projection * viewPosition;\n    clipPosition /= clipPosition.w;\n\n    gl_Position = clipPosition + vec4(screenSize * scale * vec2(glyph.x, -glyph.y), 0.0, 0.0);\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = position;\n  }\n}"])
-var projectionVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform float highlightScale;\nuniform vec4 highlightId;\nuniform vec3 axes[2];\nuniform mat4 model, view, projection;\nuniform vec2 screenSize;\nuniform vec3 clipBounds[2];\nuniform float scale, pixelRatio;\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float lscale = pixelRatio * scale;\n    if(distance(highlightId, id) < 0.0001) {\n      lscale *= highlightScale;\n    }\n\n    vec4 clipCenter   = projection * (view * (model * vec4(position, 1)));\n    vec3 dataPosition = position + 0.5*lscale*(axes[0] * glyph.x + axes[1] * glyph.y) * clipCenter.w * screenSize.y;\n    vec4 clipPosition = projection * (view * (model * vec4(dataPosition, 1)));\n\n    gl_Position = clipPosition;\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = dataPosition;\n  }\n}\n"])
+var perspectiveVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform vec4 highlightId;\nuniform float highlightScale;\nuniform mat4 model, view, projection;\nuniform vec3 clipBounds[2];\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n#ifdef OIT\nvarying float oitZ;\n#endif\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float scale = 1.0;\n    if(distance(highlightId, id) < 0.0001) {\n      scale = highlightScale;\n    }\n\n    vec4 worldPosition = model * vec4(position, 1);\n    vec4 viewPosition = view * worldPosition;\n    viewPosition = viewPosition / viewPosition.w;\n    vec4 clipPosition = projection * (viewPosition + scale * vec4(glyph.x, -glyph.y, 0, 0));\n\n    gl_Position = clipPosition;\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = position;\n#ifdef OIT\n    oitZ = viewPosition.z;\n#endif\n  }\n}"])
+var orthographicVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform mat4 model, view, projection;\nuniform vec2 screenSize;\nuniform vec3 clipBounds[2];\nuniform float highlightScale, pixelRatio;\nuniform vec4 highlightId;\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n#ifdef OIT\nvarying float oitZ;\n#endif\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float scale = pixelRatio;\n    if(distance(highlightId.bgr, id.bgr) < 0.001) {\n      scale *= highlightScale;\n    }\n\n    vec4 worldPosition = model * vec4(position, 1.0);\n    vec4 viewPosition = view * worldPosition;\n    vec4 clipPosition = projection * viewPosition;\n    clipPosition /= clipPosition.w;\n\n    gl_Position = clipPosition + vec4(screenSize * scale * vec2(glyph.x, -glyph.y), 0.0, 0.0);\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = position;\n#ifdef OIT\n    oitZ = viewPosition.z;\n#endif\n  }\n}"])
+var projectionVertSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nattribute vec3 position;\nattribute vec4 color;\nattribute vec2 glyph;\nattribute vec4 id;\n\nuniform float highlightScale;\nuniform vec4 highlightId;\nuniform vec3 axes[2];\nuniform mat4 model, view, projection;\nuniform vec2 screenSize;\nuniform vec3 clipBounds[2];\nuniform float scale, pixelRatio;\n\nvarying vec4 interpColor;\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n#ifdef OIT\nvarying float oitZ;\n#endif\n\nvoid main() {\n  if (outOfRange(clipBounds[0], clipBounds[1], position)) {\n\n    gl_Position = vec4(0,0,0,0);\n  } else {\n    float lscale = pixelRatio * scale;\n    if(distance(highlightId, id) < 0.0001) {\n      lscale *= highlightScale;\n    }\n\n    vec4 clipCenter   = projection * (view * (model * vec4(position, 1)));\n    vec3 dataPosition = position + 0.5*lscale*(axes[0] * glyph.x + axes[1] * glyph.y) * clipCenter.w * screenSize.y;\n    vec4 clipPosition = projection * (view * (model * vec4(dataPosition, 1)));\n\n    gl_Position = clipPosition;\n    interpColor = color;\n    pickId = id;\n    dataCoordinate = dataPosition;\n#ifdef OIT\n    oitZ = (view * (model * vec4(dataPosition, 1))).z;\n#endif\n  }\n}\n"])
 var drawFragSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nuniform vec3 fragClipBounds[2];\nuniform float opacity;\n\nvarying vec4 interpColor;\nvarying vec3 dataCoordinate;\n\nvoid main() {\n  if (\n    outOfRange(fragClipBounds[0], fragClipBounds[1], dataCoordinate) ||\n    interpColor.a * opacity == 0.\n  ) discard;\n  gl_FragColor = interpColor * opacity;\n}\n"])
 var pickFragSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\nuniform vec3 fragClipBounds[2];\nuniform float pickGroup;\n\nvarying vec4 pickId;\nvarying vec3 dataCoordinate;\n\nvoid main() {\n  if (outOfRange(fragClipBounds[0], fragClipBounds[1], dataCoordinate)) discard;\n\n  gl_FragColor = vec4(pickGroup, pickId.bgr);\n}"])
+var oitFragSrc = glslify(["precision highp float;\n#define GLSLIFY 1\n\nbool outOfRange(float a, float b, float p) {\n  return ((p > max(a, b)) || \n          (p < min(a, b)));\n}\n\nbool outOfRange(vec2 a, vec2 b, vec2 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y));\n}\n\nbool outOfRange(vec3 a, vec3 b, vec3 p) {\n  return (outOfRange(a.x, b.x, p.x) ||\n          outOfRange(a.y, b.y, p.y) ||\n          outOfRange(a.z, b.z, p.z));\n}\n\nbool outOfRange(vec4 a, vec4 b, vec4 p) {\n  return outOfRange(a.xyz, b.xyz, p.xyz);\n}\n\n// One pass of the order independent transparency of gl-plot3d, selected with OIT_PASS:\n//   0  the depth of the fragment, for the anchor (the nearest transparent depth of a pixel)\n//   1  the optical depth of the fragment, split between the two depth nodes next to it\n//   2  the color, weighted by the transmittance of the nodes in front of the fragment\n// A pixel has 16 depth nodes in 4 RGBA textures. With OIT_ANCHORED the nodes start at the anchor.\n// With OIT_MRT pass 1 writes the 4 textures in one draw, else the texture oitGroup.\n\nuniform vec3 fragClipBounds[2];\nuniform float opacity;\nuniform vec2 oitMap;\n\nvarying vec4 interpColor;\nvarying vec3 dataCoordinate;\nvarying float oitZ;\n\n#if OIT_PASS > 0\n\nuniform vec2 oitInvSize;\n\n#ifdef OIT_ANCHORED\nuniform sampler2D oitAnchor;\n#endif\n\n// Position of a depth among the nodes, in 0 to 15: logarithmic next to the anchor and linear behind it,\n// or linear in the depth range of the transparent objects\nfloat nodeCoordinate(float f) {\n#ifdef OIT_ANCHORED\n  float u = max(f - texture2D(oitAnchor, gl_FragCoord.xy * oitInvSize).r, 0.0);\n  float x = 8.0 * log(1.0 + u * 8192.0) / 9.011035 + 7.0 * u;\n#else\n  float x = clamp(f, 0.0, 1.0) * 15.0;\n#endif\n  return clamp(x, 0.0, 15.0);\n}\n\n#endif\n\n#if OIT_PASS == 1\n\n#ifndef OIT_MRT\nuniform float oitGroup;\n#endif\n\n// The share of the 4 nodes of one texture in a fragment between the nodes k and k + 1\nvec4 tent(vec4 node, float k, float fr, float tau) {\n  return tau * ((1.0 - fr) * (1.0 - step(0.5, abs(node - k))) + fr * (1.0 - step(0.5, abs(node - k - 1.0))));\n}\n\n#endif\n\n#if OIT_PASS == 2\n\nuniform sampler2D oitOpticalDepth0, oitOpticalDepth1, oitOpticalDepth2, oitOpticalDepth3;\n\n// Mean transmittance within a node of optical depth n\nfloat phi(float n) {\n  return n < 0.01 ? 1.0 - n * (0.5 - n * (0.16666667 - n * 0.041666668)) : (1.0 - exp(-n)) / n;\n}\n\n// Steps through node j: keeps its weight if it is node k or k + 1, then adds it to what lies in front\nvoid node(float n, float j, float k, inout float front, inout float wk, inout float wk1) {\n  float w = front * phi(n);\n  if(abs(k - j) < 0.5) wk = w;\n  if(abs(k + 1.0 - j) < 0.5) wk1 = w;\n  front *= exp(-n);\n}\n\nvoid nodes(vec4 t, float j, float k, inout float front, inout float wk, inout float wk1) {\n  node(t.x, j, k, front, wk, wk1);\n  node(t.y, j + 1.0, k, front, wk, wk1);\n  node(t.z, j + 2.0, k, front, wk, wk1);\n  node(t.w, j + 3.0, k, front, wk, wk1);\n}\n\n#endif\n\nvoid main() {\n  if (\n    outOfRange(fragClipBounds[0], fragClipBounds[1], dataCoordinate) ||\n    interpColor.a * opacity == 0.\n  ) discard;\n\n  float f = (-oitZ - oitMap.x) * oitMap.y;\n\n#if OIT_PASS == 0\n  gl_FragColor = vec4(f, f, f, f);\n#else\n  float a = min(interpColor.a * opacity, 0.99609375);\n  float tau = -log(1.0 - a);\n  float x = nodeCoordinate(f);\n  float k = min(floor(x), 14.0);\n  float fr = x - k;\n#endif\n\n#if OIT_PASS == 1\n  vec4 first = vec4(0.0, 1.0, 2.0, 3.0);\n#ifdef OIT_MRT\n  gl_FragData[0] = tent(first, k, fr, tau);\n  gl_FragData[1] = tent(first + 4.0, k, fr, tau);\n  gl_FragData[2] = tent(first + 8.0, k, fr, tau);\n  gl_FragData[3] = tent(first + 12.0, k, fr, tau);\n#else\n  gl_FragColor = tent(first + 4.0 * oitGroup, k, fr, tau);\n#endif\n#endif\n\n#if OIT_PASS == 2\n  vec2 uv = gl_FragCoord.xy * oitInvSize;\n  float front = 1.0;\n  float wk = 0.0;\n  float wk1 = 0.0;\n  nodes(texture2D(oitOpticalDepth0, uv), 0.0, k, front, wk, wk1);\n  nodes(texture2D(oitOpticalDepth1, uv), 4.0, k, front, wk, wk1);\n  nodes(texture2D(oitOpticalDepth2, uv), 8.0, k, front, wk, wk1);\n  nodes(texture2D(oitOpticalDepth3, uv), 12.0, k, front, wk, wk1);\n  float w = tau * ((1.0 - fr) * wk + fr * wk1);\n  gl_FragColor = vec4(interpColor.rgb * w, w);\n#endif\n}\n"])
 
 var ATTRIBUTES = [
   {name: 'position', type: 'vec3'},
@@ -20596,123 +20633,71 @@ exports.createPickProject = function(gl) {
   return createShader(gl, pickProject)
 }
 
-// ---- order independent transparency shaders ----
-// Variants of the three marker vertex shaders that also output the view depth (oitZ),
-// plus generated fragment shaders for the anchor (0), optical depth (1) and colour (2) passes.
-var OIT_HELPERS = drawFragSrc.split('uniform vec3 fragClipBounds')[0]
+//The shaders of the order independent transparency of gl-plot3d, shared by the point clouds of a context.
+//lib/oit-fragment.glsl describes the switches.
+var oitCache = new WeakMap()
 
-function oitPatchVertex(src, assignment, zExpr) {
-  if(src.indexOf(assignment) < 0 || src.indexOf('varying vec3 dataCoordinate;') < 0) {
-    throw new Error('oit: cannot patch vertex shader')
+function createOIT(gl, pass, anchored, mrt) {
+  var fragment = '#define OIT_PASS ' + pass + '\n' + oitFragSrc
+  if(anchored) {
+    fragment = '#define OIT_ANCHORED\n' + fragment
   }
-  return src.replace('varying vec3 dataCoordinate;', 'varying vec3 dataCoordinate;\nvarying float oitZ;')
-            .replace(assignment, assignment + '\n    oitZ = ' + zExpr + ';')
+  if(mrt) {
+    fragment = '#extension GL_EXT_draw_buffers : require\n#define OIT_MRT\n' + fragment
+  }
+  function create(vertex) {
+    return createShader(gl, {
+      vertex: '#define OIT\n' + vertex,
+      fragment: fragment,
+      attributes: ATTRIBUTES
+    })
+  }
+  return {
+    perspective: create(perspectiveVertSrc),
+    ortho: create(orthographicVertSrc),
+    project: create(projectionVertSrc)
+  }
 }
 
-function oitFragSrc(o) {
-  var K = o.K, T = K / 4, i, j, c, s = ''
-  var f1 = function(x) { return x.toFixed(6) }
-  if(o.pass === 1 && o.mrt) s += '#extension GL_EXT_draw_buffers : require\n'
-  s += OIT_HELPERS
-  s += 'uniform vec3 fragClipBounds[2];\nuniform float opacity;\nuniform vec2 oitMap;\nuniform vec2 oitInvSize;\nuniform float oitGroup;\n'
-  if(o.pass > 0 && o.anchored) s += 'uniform sampler2D oitAnchor;\n'
-  if(o.pass === 2) {
-    for(i = 0; i < T; ++i) s += 'uniform sampler2D oitTau' + i + ';\n'
-  }
-  s += 'varying vec4 interpColor;\nvarying vec3 dataCoordinate;\nvarying float oitZ;\n'
-
-  if(o.pass > 0) {
-    // node coordinate in [0, K-1]: log-plus-linear warp of the distance to the anchor (D),
-    // or linear in the depth extent of the transparent data (D2)
-    s += 'float oitX(float f) {\n'
-    if(o.anchored) {
-      var Klog = K === 8 ? 4 : 8
-      var delta = K === 8 ? 1 / 1024 : 1 / 8192
-      s += '  float u = max(f - texture2D(oitAnchor, gl_FragCoord.xy * oitInvSize).r, 0.0);\n'
-      s += '  float x = ' + f1(Klog) + ' * log(1.0 + u * ' + f1(1 / delta) + ') / ' + f1(Math.log(1 + 1 / delta)) + ' + ' + f1(K - 1 - Klog) + ' * u;\n'
-    } else {
-      s += '  float x = clamp(f, 0.0, 1.0) * ' + f1(K - 1) + ';\n'
-    }
-    s += '  return clamp(x, 0.0, ' + f1(K - 1) + ');\n}\n'
-  }
-  if(o.pass === 2) {
-    s += 'float oitPhi(float N) {\n  return N < 0.01 ? 1.0 - N * (0.5 - N * (0.16666667 - N * 0.041666668)) : (1.0 - exp(-N)) / N;\n}\n'
-  }
-
-  s += 'void main() {\n'
-  s += '  if (outOfRange(fragClipBounds[0], fragClipBounds[1], dataCoordinate) || interpColor.a * opacity == 0.) discard;\n'
-  s += '  float f = (-oitZ - oitMap.x) * oitMap.y;\n'
-  if(o.pass === 0) {
-    s += '  gl_FragColor = vec4(f, f, f, f);\n}\n'
-    return s
-  }
-  s += '  float a = min(interpColor.a * opacity, 0.99609375);\n'
-  s += '  float tau = -log(1.0 - a);\n'
-  s += '  float x = oitX(f);\n'
-  s += '  float k = min(floor(x), ' + f1(K - 2) + ');\n'
-  s += '  float fr = x - k;\n'
-  if(o.pass === 1) {
-    var tent = function(nv) {
-      return 'tau * ((1.0 - fr) * (1.0 - step(0.5, abs(' + nv + ' - k))) + fr * (1.0 - step(0.5, abs(' + nv + ' - k - 1.0))))'
-    }
-    if(o.mrt) {
-      for(i = 0; i < T; ++i) {
-        s += '  gl_FragData[' + i + '] = ' + tent('(vec4(0.0, 1.0, 2.0, 3.0) + ' + f1(4 * i) + ')') + ';\n'
-      }
-    } else {
-      s += '  gl_FragColor = ' + tent('(vec4(0.0, 1.0, 2.0, 3.0) + 4.0 * oitGroup)') + ';\n'
-    }
-    s += '}\n'
-    return s
-  }
-  // colour pass: telescoping weights from the optical-depth nodes
-  s += '  vec2 uv = gl_FragCoord.xy * oitInvSize;\n'
-  s += '  float Tb = 1.0, Wk = 0.0, Wk1 = 0.0, N, W;\n'
-  for(i = 0; i < T; ++i) {
-    s += '  vec4 t' + i + ' = texture2D(oitTau' + i + ', uv);\n'
-    for(c = 0; c < 4; ++c) {
-      j = 4 * i + c
-      s += '  N = t' + i + '.' + 'xyzw'.charAt(c) + '; W = Tb * oitPhi(N);\n'
-      s += '  if(abs(k - ' + f1(j) + ') < 0.5) Wk = W;\n'
-      s += '  if(abs(k + 1.0 - ' + f1(j) + ') < 0.5) Wk1 = W;\n'
-      s += '  Tb *= exp(-N);\n'
-    }
-  }
-  s += '  float w = tau * ((1.0 - fr) * Wk + fr * Wk1);\n'
-  s += '  gl_FragColor = vec4(interpColor.rgb * w, w);\n}\n'
-  return s
-}
-
-var oitShaderCache = []
-
-// o: {pass: 0|1|2, K, anchored, mrt}
-function getOITShaders(gl, o) {
-  var entry = null
-  for(var i = oitShaderCache.length - 1; i >= 0; --i) {
-    if(oitShaderCache[i].gl === gl) entry = oitShaderCache[i]
-    else if(oitShaderCache[i].gl.isContextLost()) oitShaderCache.splice(i, 1)
-  }
+//Call once for each user of the shaders of a context, and releaseOIT when the user is done
+exports.acquireOIT = function(gl) {
+  var entry = oitCache.get(gl)
   if(!entry) {
-    entry = {gl: gl, map: {}}
-    oitShaderCache.push(entry)
+    entry = {count: 0, sets: {}}
+    oitCache.set(gl, entry)
   }
-  var key = o.pass === 0 ? '0' : [o.pass, o.K, o.anchored ? 1 : 0, o.mrt ? 1 : 0].join('-')
-  if(!entry.map[key]) {
-    var frag = oitFragSrc(o)
-    var mk = function(vert) {
-      return createShader(gl, {vertex: vert, fragment: frag, attributes: ATTRIBUTES})
-    }
-    entry.map[key] = {
-      perspective: mk(oitPatchVertex(perspectiveVertSrc, 'dataCoordinate = position;', 'viewPosition.z')),
-      ortho: mk(oitPatchVertex(orthographicVertSrc, 'dataCoordinate = position;', 'viewPosition.z')),
-      project: mk(oitPatchVertex(projectionVertSrc, 'dataCoordinate = dataPosition;', '(view * (model * vec4(dataPosition, 1))).z'))
-    }
-  }
-  return entry.map[key]
+  entry.count += 1
 }
 
+//Frees the shaders of a context with its last user
+exports.releaseOIT = function(gl) {
+  var entry = oitCache.get(gl)
+  if(!entry) {
+    return
+  }
+  entry.count -= 1
+  if(entry.count > 0) {
+    return
+  }
+  for(var key in entry.sets) {
+    var set = entry.sets[key]
+    set.perspective.dispose()
+    set.ortho.dispose()
+    set.project.dispose()
+  }
+  oitCache.delete(gl)
+}
 
-exports.getOITShaders = getOITShaders
+//The shaders of one pass: pass is 0, 1 or 2. Call acquireOIT first.
+exports.getOIT = function(gl, pass, anchored, mrt) {
+  var entry = oitCache.get(gl)
+  mrt = mrt && pass === 1
+  var key = pass + (anchored ? 'a' : '') + (mrt ? 'm' : '')
+  if(!entry.sets[key]) {
+    entry.sets[key] = createOIT(gl, pass, anchored, mrt)
+  }
+  return entry.sets[key]
+}
 
 
 /***/ },
@@ -20821,6 +20806,7 @@ function PointCloud(
   this.pickPerspectiveShader = pickPerspectiveShader
   this.pickOrthoShader       = pickOrthoShader
   this.pickProjectShader     = pickProjectShader
+  this.oitAcquired           = false
   this.points                = []
 
   this._selectResult = new ScatterPlotPickResult(0, [0,0,0])
@@ -20915,7 +20901,7 @@ function getClipBounds(bounds) {
   return result
 }
 
-function drawProject(shader, points, camera, pixelRatio, oit) {
+function drawProject(shader, points, camera, pixelRatio) {
   var axesProject = points.axesProject
 
   var gl         = points.gl
@@ -20937,7 +20923,6 @@ function drawProject(shader, points, camera, pixelRatio, oit) {
   VIEW_SHAPE[1] = 2.0/gl.drawingBufferHeight
 
   shader.bind()
-  if(oit) setOITUniforms(shader, oit)
   uniforms.view           = view
   uniforms.projection     = projection
   uniforms.screenSize     = VIEW_SHAPE
@@ -21035,18 +21020,17 @@ var NEG_INFINITY3 = [-1e8, -1e8, -1e8]
 var POS_INFINITY3 = [1e8, 1e8, 1e8]
 var CLIP_GROUP    = [NEG_INFINITY3, POS_INFINITY3]
 
-function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw, oit) {
+function drawFull(shader, pshader, points, camera, pixelRatio, transparent, forceDraw) {
   var gl = points.gl
 
   if(transparent === points.projectHasAlpha || forceDraw) {
-    drawProject(pshader, points, camera, pixelRatio, oit)
+    drawProject(pshader, points, camera, pixelRatio)
   }
 
   if(transparent === points.hasAlpha || forceDraw) {
 
     shader.bind()
     var uniforms = shader.uniforms
-    if(oit) setOITUniforms(shader, oit)
 
     uniforms.model      = camera.model      || IDENTITY
     uniforms.view       = camera.view       || IDENTITY
@@ -21094,24 +21078,34 @@ proto.drawTransparent = function(camera) {
   drawFull(shader, this.projectShader, this, camera, this.pixelRatio, true, false)
 }
 
-// ---- draw this object into one of the order independent passes ----
-proto.isOIT = true
-
 function setOITUniforms(shader, oit) {
-  var u = shader.uniforms
-  u.oitMap = oit.map
-  u.oitInvSize = oit.invSize
-  u.oitGroup = oit.group
-  if(oit.pass > 0 && oit.anchored) u.oitAnchor = oit.anchorUnit
+  shader.bind()
+  var uniforms = shader.uniforms
+  uniforms.oitMap     = oit.depthMap
+  uniforms.oitInvSize = oit.invSize
+  uniforms.oitGroup   = oit.group
+  if(oit.pass > 0 && oit.anchored) {
+    uniforms.oitAnchor = oit.anchorUnit
+  }
   if(oit.pass === 2) {
-    for(var i = 0; i < oit.K / 4; ++i) u['oitTau' + i] = oit.tauUnit + i
+    uniforms.oitOpticalDepth0 = oit.opticalDepthUnit
+    uniforms.oitOpticalDepth1 = oit.opticalDepthUnit + 1
+    uniforms.oitOpticalDepth2 = oit.opticalDepthUnit + 2
+    uniforms.oitOpticalDepth3 = oit.opticalDepthUnit + 3
   }
 }
 
+//Draws one pass of the order independent transparency of gl-plot3d
 proto.drawOIT = function(camera, oit) {
-  var sh = shaders.getOITShaders(this.gl, oit)
-  var shader = this.useOrtho ? sh.ortho : sh.perspective
-  drawFull(shader, sh.project, this, camera, this.pixelRatio, true, false, oit)
+  if(!this.oitAcquired) {
+    shaders.acquireOIT(this.gl)
+    this.oitAcquired = true
+  }
+  var set = shaders.getOIT(this.gl, oit.pass, oit.anchored, oit.mrt)
+  var shader = this.useOrtho ? set.ortho : set.perspective
+  setOITUniforms(set.project, oit)
+  setOITUniforms(shader, oit)
+  drawFull(shader, set.project, this, camera, this.pixelRatio, true, false)
 }
 
 proto.drawPick = function(camera) {
@@ -21589,6 +21583,10 @@ proto.dispose = function() {
   this.orthoShader.dispose()
   this.pickPerspectiveShader.dispose()
   this.pickOrthoShader.dispose()
+  if(this.oitAcquired) {
+    shaders.releaseOIT(this.gl)
+    this.oitAcquired = false
+  }
 
   //Vertex array
   this.vao.dispose()
