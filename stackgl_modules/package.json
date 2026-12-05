@@ -19,7 +19,7 @@
     "gl-error3d": "^1.0.17",
     "gl-line3d": "^1.2.2",
     "gl-mesh3d": "^2.3.2",
-    "gl-plot3d": "github:settylab/gl-plot3d#d054d4cfc56c35df9fd603344b48d5a5e0877422",
+    "gl-plot3d": "github:settylab/gl-plot3d#e68f3db7da0e319755d8df6aec1c0b6a0e83385b",
     "gl-scatter3d": "github:settylab/gl-scatter3d#370d619a7ec1351f87989c9963a37cd4ccb06e5b",
     "gl-shader": "4.3.1",
     "gl-spikes3d": "^1.0.11",
