@@ -1548,10 +1548,21 @@ describe('Test gl3d pick pass:', function() {
         });
         return out;
     }
+    // Wait for the frame of the scene that follows a pointer event. With the pick pass in each frame, or with
+    // the axis spikes on, the hover events come from that frame, and a frame can take longer than a fixed delay.
+    const frame = () =>
+        new Promise((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        });
     function moves(list) {
         var p = Promise.resolve();
         list.forEach(function(xy) {
-            p = p.then(function() { mouseEvent('mousemove', xy[0], xy[1]); }).then(delay(60));
+            p = p
+                .then(() => {
+                    mouseEvent('mousemove', xy[0], xy[1]);
+                })
+                .then(delay(60))
+                .then(frame);
         });
         return p;
     }
@@ -1741,6 +1752,31 @@ describe('Test gl3d pick pass:', function() {
         .then(done, done.fail);
     });
 
+    it('@gl gives no hover for a trace before the frame that draws it', function(done) {
+        // A pointer that rests on a scene sends an event when the canvas appears, before the first frame with the trace.
+        // The pick pass on demand must find nothing then, as the pick pass in the frame did.
+        const labels = () => document.querySelectorAll('g.hovertext').length;
+        Plotly.newPlot(gd, Lib.extendDeep({}, mesh3dcoloringMock))
+            .then(() => {
+                mouseEvent('mousemove', 600, 200);
+            })
+            .then(frame)
+            .then(() => {
+                expect(labels()).toBe(0, 'no label for a mesh that no frame drew');
+            })
+            .then(delay(300))
+            .then(() => {
+                expect(labels()).toBe(0, 'and none later without a pointer event');
+                mouseEvent('mousemove', 601, 201);
+            })
+            .then(delay(20))
+            .then(frame)
+            .then(() => {
+                expect(labels()).toBe(1, 'the mesh is under that pointer: a move at rest finds it');
+            })
+            .then(done, done.fail);
+    });
+
     it('@gl a hover move draws no frame when the axis spikes are off, and gives the same events', function(done) {
         function run(spikes) {
             var L = layout();
@@ -1763,8 +1799,10 @@ describe('Test gl3d pick pass:', function() {
             })
             .then(function() { mouseEvent('mousedown', 305, 230, {buttons: 1}); })
             .then(delay(60))
+            .then(frame)
             .then(function() { mouseEvent('mouseup', 305, 230); })
             .then(delay(60))
+            .then(frame)
             .then(function() { return moves([[5, 5]]); })
             .then(function() {
                 expect(document.querySelectorAll('g.hovertext').length).toBe(0);
