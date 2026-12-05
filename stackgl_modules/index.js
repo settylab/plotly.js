@@ -21103,6 +21103,7 @@ function createScene(options) {
       }
       //Create new pick buffer
       var nbuffer = createSelect(gl, viewShape)
+      pickDrawn = false
       pickBufferIds[i] = numPick
       pickBuffers.push(nbuffer)
       pickBufferCount.push(pickCount)
@@ -21134,6 +21135,7 @@ function createScene(options) {
     pickBufferIds.push(-1)
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -21149,6 +21151,7 @@ function createScene(options) {
     pickBufferIds.pop()
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -21161,6 +21164,10 @@ function createScene(options) {
     if(pickTimer) {
       clearTimeout(pickTimer)
       pickTimer = null
+    }
+    if(pickWait) {
+      clearTimeout(pickWait)
+      pickWait = null
     }
 
     window.removeEventListener('resize', resizeListener)
@@ -21238,7 +21245,7 @@ function createScene(options) {
           schedulePick()
         }
 
-        for(var i=0; i<numPick && pickNow && !pickEmpty; ++i) {
+        for(var i=0; i<numPick && pickNow && !pickEmpty && pickDrawn; ++i) {
           var result = pickBuffers[i].query(x, pickShape[1] - y - 1, scene.pickRadius)
           if(result) {
             if(result.distance > selection.distance) {
@@ -21321,6 +21328,15 @@ function createScene(options) {
   var pickFrameSeen = false
   var pickEmpty = false
   var pickUnread = false   // AnnZarro: a pick pass is drawn and not read back yet
+  // AnnZarro: false until a pick pass has drawn every pick buffer. A new buffer holds memory from the pool, not a
+  // picture, so no query reads the buffers before that.
+  var pickDrawn = false
+  // AnnZarro: the pick pass of a frame was read back 1 ms after the frame, so a pointer event right after a frame saw
+  // the picture of the frame before. A pass on demand waits as long: pickWait is set for 1 ms after a frame that changed it.
+  var pickWait = null
+  // AnnZarro: true from a change of the objects (add, remove) to the next frame. Only that frame starts the wait: after
+  // a frame that moves the camera, the pass on demand answers at once, where the frame pass gave the picture of the frame before.
+  var pickNew = true
 
   // AnnZarro: true if some object that is drawn into a pick buffer can be picked
   function anyPickable() {
@@ -21344,7 +21360,13 @@ function createScene(options) {
     if(!pickFrameSeen || scene.pickHold || scene._stopped || scene.contextLost) {
       return
     }
-    if(pickDirty) {
+    // Not while a change waits for its frame (an object added, removed or updated, a new size), nor in the 1 ms after
+    // the frame that drew a change: a pass on demand shows what the last frame drew, as the pass in the frame did.
+    // That frame starts the idle timer again.
+    if(pickDirty && pickWait && !dirty) {
+      // the query above cancelled the idle pass: keep it for after the wait
+      schedulePick()
+    } else if(pickDirty && !dirty) {
       pickDirty = false
       renderPick()
       // the pick pass draws at pixel ratio 1; objects read their own ratio when a query follows (mesh pick)
@@ -21427,6 +21449,7 @@ function createScene(options) {
       }
       buf.end()
     }
+    pickDrawn = true
   }
 
   var nBounds = [
@@ -21939,6 +21962,15 @@ function createScene(options) {
       if(scene.pickMode === 'lazy') {
         // AnnZarro: not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
         schedulePick()
+        if(pickNew) {
+          if(pickWait) {
+            clearTimeout(pickWait)
+          }
+          pickWait = setTimeout(function() {
+            pickWait = null
+          }, 1)
+        }
+        pickNew = false
       } else if(!scene.pickHold) {
         pickDirty = false
         renderPick()
