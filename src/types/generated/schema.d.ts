@@ -13742,6 +13742,11 @@ export interface Scene {
      * @default 'closest'
      */
     hovermode?: 'closest' | false;
+    /**
+     * Determines how translucent `scatter3d` markers blend. With *off*, the markers blend in draw order. The picture then depends on the order of the traces and of the points. With *auto*, the markers blend by depth and the draw order has no effect. This uses extra render passes and float render targets. The targets need memory in proportion to the size of the plot. If the graphics hardware lacks a feature, plotly.js falls back to *off*. The scene reports the result in `getOITStatus()` and in the `plotly_oitstatus` event.
+     * @default 'off'
+     */
+    oit?: 'off' | 'auto';
     /** Controls persistence of user-driven changes in camera attributes. Defaults to `layout.uirevision`. */
     uirevision?: any;
     xaxis?: {
