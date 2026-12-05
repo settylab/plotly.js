@@ -19022,6 +19022,7 @@ function createScene(options) {
     pickBufferIds.push(-1)
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -19037,6 +19038,7 @@ function createScene(options) {
     pickBufferIds.pop()
     dirty = true
     pickDirty = true
+    pickNew = true
     reallocPickIds()
   }
 
@@ -19211,6 +19213,9 @@ function createScene(options) {
   // The pick pass of a frame was read back 1 ms after the frame, so a pointer event right after a frame saw the
   // picture of the frame before. A pass on demand waits as long: pickWait is set for 1 ms after a frame that changed it.
   var pickWait = null
+  // True from a change of the objects (add, remove) to the next frame. Only that frame starts the wait: after a frame
+  // that moves the camera, the pass on demand answers at once, where the frame pass gave the picture of the frame before.
+  var pickNew = true
 
   // True if some object that is drawn into a pick buffer can be picked
   function anyPickable() {
@@ -19452,12 +19457,15 @@ function createScene(options) {
       if(scene.pickMode === 'lazy') {
         // Not in this frame: a pointer event that queries the buffer draws it, or the idle timer does
         schedulePick()
-        // (one timer at a time: a scene that draws frame after frame must not hold the wait for good)
-        if(!pickWait) {
+        if(pickNew) {
+          if(pickWait) {
+            clearTimeout(pickWait)
+          }
           pickWait = setTimeout(function() {
             pickWait = null
           }, 1)
         }
+        pickNew = false
       } else {
         pickDirty = false
         renderPick()
