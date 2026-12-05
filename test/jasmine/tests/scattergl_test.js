@@ -1005,12 +1005,19 @@ describe('scattergl Float32Array positions', () => {
     function groups() { return gd._fullLayout._plots.xy._scene.scatter2d.groups; }
 
     function options(i) { return gd._fullLayout._plots.xy._scene.markerOptions[i]; }
+    // The prototype of the contexts that regl gets. With virtual-webgl, it is not WebGLRenderingContext.prototype.
+    let glProto;
+    function contextPrototype() {
+        if (!glProto) glProto = Object.getPrototypeOf(document.createElement('canvas').getContext('webgl'));
+        return glProto;
+    }
     // Record the byte length of each Float32Array that goes to the GPU
     function countUploads() {
         let uploads = [];
+        let proto = contextPrototype();
         ['bufferData', 'bufferSubData'].forEach((name) => {
-            let orig = WebGLRenderingContext.prototype[name];
-            spyOn(WebGLRenderingContext.prototype, name).and.callFake(function () {
+            let orig = proto[name];
+            spyOn(proto, name).and.callFake(function () {
                 let d = arguments[name === 'bufferData' ? 1 : 2];
                 if (d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
                 return orig.apply(this, arguments);
@@ -1277,9 +1284,11 @@ describe('regl-scatter2d {x, y} positions', () => {
         Plotly.newPlot(gd, [{type: 'scattergl', mode: 'markers', x: [0, 1], y: [0, 1]}]).then(() => {
             regl = gd._fullLayout._glcanvas.data()[0].regl;
             sc = createScatter(regl);
+            // With virtual-webgl, the context of regl does not use WebGLRenderingContext.prototype
+            let proto = Object.getPrototypeOf(regl._gl);
             ['bufferData', 'bufferSubData'].forEach((name) => {
-                let orig = WebGLRenderingContext.prototype[name];
-                spyOn(WebGLRenderingContext.prototype, name).and.callFake(function () {
+                let orig = proto[name];
+                spyOn(proto, name).and.callFake(function () {
                     let d = arguments[name === 'bufferData' ? 1 : 2];
                     if (d instanceof Float32Array && d.byteLength) uploads.push(d.byteLength);
                     return orig.apply(this, arguments);
