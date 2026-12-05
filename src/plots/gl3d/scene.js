@@ -303,7 +303,7 @@ proto.initializeGLPlot = function() {
     return true;
 };
 
-// order independent transparency status: {mode, tier, reason, format, mrt, nodes, passes, ...}
+// order independent transparency status: {active, reason, anchored, mrt, nodes, passes, format, mixed, bytes}
 proto.getOITStatus = function() {
     return this.glplot && this.glplot.getOITStatus ? this.glplot.getOITStatus() : null;
 };

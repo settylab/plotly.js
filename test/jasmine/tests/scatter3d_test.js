@@ -411,14 +411,10 @@ describe('Test scatter3d interactions:', function() {
             for (let i = 0; i < 3; i++) expect(got[i]).toBeCloseTo(want[i], -0.8, 'channel ' + i + ': ' + got + ' vs ' + want);
         }
 
-        afterEach(function() {
-            window.__plotlyOITTestHooks = null;
-        });
-
         it('@gl scene.oit auto orders red over blue from either side', function(done) {
             plot(2.5, 0.5, 'auto')
                 .then(function() {
-                    expect(status().mode).toBe('D');
+                    expect(status().active).toBe(true);
                     expectNear(centre(), [192, 64, 128]);
                     return plot(-2.5, 0.5, 'auto');
                 })
@@ -443,13 +439,14 @@ describe('Test scatter3d interactions:', function() {
         it('@gl scene.oit off blends in draw order and opaque scenes skip the new passes', function(done) {
             plot(2.5, 0.5)
                 .then(function() {
-                    expect(status().mode).toBe('legacy');
+                    expect(status().active).toBe(false);
                     expect(status().reason).toBe('off');
                     expectNear(centre(), [128, 64, 192]);
                     return plot(2.5, 1, 'auto');
                 })
                 .then(function() {
-                    expect(status().mode).toBe('none');
+                    expect(status().active).toBe(false);
+                    expect(status().reason).toBe('no-transparent');
                 })
                 .then(done, done.fail);
         });
@@ -460,15 +457,14 @@ describe('Test scatter3d interactions:', function() {
             plot(2.5, 0.5, 'off')
                 .then(function() {
                     off = readPixels();
-                    window.__plotlyOITTestHooks = { disableExt: ['WEBGL_color_buffer_float', 'EXT_color_buffer_half_float'] };
                     gd.on('plotly_oitstatus', (s) => events.push(s));
-                    glplot().resetOIT();
-                    glplot().setOIT('auto');
+                    glplot().setOIT('auto', {
+                        disableExtensions: ['WEBGL_color_buffer_float', 'EXT_color_buffer_half_float']
+                    });
                 })
                 .then(delay(200))
                 .then(function() {
-                    expect(status().mode).toBe('legacy');
-                    expect(status().tier).toBe(4);
+                    expect(status().active).toBe(false);
                     expect(status().reason).toBe('no-float-target');
                     expect(events.length).toBeGreaterThan(0);
                     const px = readPixels();
@@ -479,27 +475,29 @@ describe('Test scatter3d interactions:', function() {
                 .then(done, done.fail);
         });
 
-        it('@gl scene.oit auto falls back when the render targets cannot be allocated', function(done) {
+        it('@gl scene.oit auto falls back when the render targets exceed the memory limit', function(done) {
             plot(2.5, 0.5, 'off')
                 .then(function() {
-                    window.__plotlyOITTestHooks = { failAlloc: true };
-                    glplot().resetOIT();
-                    glplot().setOIT('auto');
+                    glplot().setOIT('auto', { maxBytes: 1 });
                 })
                 .then(delay(200))
                 .then(function() {
-                    expect(status().mode).toBe('legacy');
-                    expect(status().reason).toBe('alloc-failed');
+                    expect(status().active).toBe(false);
+                    expect(status().reason).toBe('over-budget');
                 })
                 .then(done, done.fail);
         });
 
         it('@gl scene.oit auto uses global depth nodes without MIN blending', function(done) {
-            window.__plotlyOITTestHooks = { disableExt: ['EXT_blend_minmax'] };
             plot(2.5, 0.5, 'auto')
                 .then(function() {
-                    expect(status().mode).toBe('D2');
-                    expect(status().reason).toBe('no-minmax-anchor');
+                    expect(status().anchored).toBe(true);
+                    glplot().setOIT('auto', { disableExtensions: ['EXT_blend_minmax'] });
+                })
+                .then(delay(200))
+                .then(function() {
+                    expect(status().active).toBe(true);
+                    expect(status().anchored).toBe(false);
                     expectNear(centre(), [192, 64, 128]);
                 })
                 .then(done, done.fail);
@@ -510,9 +508,7 @@ describe('Test scatter3d interactions:', function() {
             plot(2.5, 0.5, 'auto')
                 .then(function() {
                     ref = readPixels();
-                    window.__plotlyOITTestHooks = { disableExt: ['WEBGL_draw_buffers'] };
-                    glplot().resetOIT();
-                    glplot().setOIT('auto');
+                    glplot().setOIT('auto', { disableExtensions: ['WEBGL_draw_buffers'] });
                 })
                 .then(delay(200))
                 .then(function() {
@@ -530,13 +526,13 @@ describe('Test scatter3d interactions:', function() {
             const modes = [];
             plot(2.5, 0.5, 'off')
                 .then(function() {
-                    gd.on('plotly_oitstatus', (s) => modes.push(s.mode));
+                    gd.on('plotly_oitstatus', (s) => modes.push(s.active));
                     return Plotly.relayout(gd, 'scene.oit', 'auto');
                 })
                 .then(delay(300))
                 .then(function() {
-                    expect(status().mode).toBe('D');
-                    expect(modes).toContain('D');
+                    expect(status().active).toBe(true);
+                    expect(modes).toContain(true);
                     expectNear(centre(), [192, 64, 128]);
                 })
                 .then(done, done.fail);
