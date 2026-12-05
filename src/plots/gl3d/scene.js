@@ -293,7 +293,24 @@ proto.initializeGLPlot = function() {
         scene.render();
     };
 
+    // A static scene gets no level of detail, because an image must show every point.
+    scene.glplot.onlod = (state) => {
+        const gd = scene.graphDiv;
+        if(gd?.emit) gd.emit('plotly_lod', { subplot: scene.id, ...state });
+    };
+    scene.glplot.lod = scene.staticMode ? null : scene.fullSceneLayout.lod;
+
     return true;
+};
+
+/**
+ * Get the level of detail of the scene.
+ *
+ * @returns `{state, stride, shown, total, settle}`. `state` is 'off', 'preview' or 'full'. `settle()` draws every point now.
+ */
+proto.getLOD = function() {
+    const { lodState, lodSettle } = this.glplot;
+    return { ...lodState, settle: lodSettle };
 };
 
 proto.render = function() {
@@ -579,6 +596,8 @@ proto.plot = function(sceneData, fullLayout, layout) {
     scene.setViewport(fullSceneLayout);
     scene.updateFx(fullSceneLayout.dragmode, fullSceneLayout.hovermode);
     scene.camera.enableWheel = scene.graphDiv._context._scrollZoom.gl3d;
+
+    scene.glplot.lod = scene.staticMode ? null : fullSceneLayout.lod;
 
     // Update scene background
     scene.glplot.setClearColor(str2RGBAarray(fullSceneLayout.bgcolor));
@@ -1093,8 +1112,11 @@ proto.toImage = function(format) {
     if(!format) format = 'png';
     if(scene.staticMode) scene.container.appendChild(STATIC_CANVAS);
 
-    // Force redraw
+    // Force redraw. Disc markers take a slower, smoother edge path on targets without multisampling.
+    var exportObjs = scene.glplot.objects;
+    for(var oi = 0; oi < exportObjs.length; oi++) exportObjs[oi].discExport = true;
     scene.glplot.redraw();
+    for(var oj = 0; oj < exportObjs.length; oj++) exportObjs[oj].discExport = false;
 
     // Grab context and yank out pixels
     var gl = scene.glplot.gl;

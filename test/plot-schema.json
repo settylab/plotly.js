@@ -6708,6 +6708,49 @@
             false
           ]
         },
+        "lod": {
+          "budget": {
+            "description": "Sets the largest number of markers in a preview. The stride k is the smallest power of two, from 2 to `maxstride`, that brings the markers within this number.",
+            "dflt": 2500000,
+            "editType": "plot",
+            "min": 1,
+            "valType": "number"
+          },
+          "editType": "plot",
+          "maxstride": {
+            "description": "Sets the largest stride of a preview.",
+            "dflt": 64,
+            "editType": "plot",
+            "min": 2,
+            "valType": "integer"
+          },
+          "minpoints": {
+            "description": "Sets the number of `scatter3d` disc markers from which a camera move shows a preview. A preview draws every k-th marker of every trace and no pick pass. The scene draws every marker again `settle` milliseconds after the last camera move. 0 turns the preview off. The graph emits `plotly_lod` when the state changes.",
+            "dflt": 0,
+            "editType": "plot",
+            "min": 0,
+            "valType": "number"
+          },
+          "role": "object",
+          "settle": {
+            "description": "Sets the time in milliseconds between the last camera move and the full picture.",
+            "dflt": 150,
+            "editType": "plot",
+            "min": 0,
+            "valType": "number"
+          }
+        },
+        "markerrender": {
+          "description": "Sets how circle markers of *scatter3d* traces are drawn. The symbols *circle* and *circle-open* have two forms. *glyph* draws each marker as a mesh of 60 to 104 vertices. This is the default. *disc* draws each marker as one round point sprite. It needs far less memory and draws faster. The edge of a disc differs from the edge of a glyph by about one pixel. A marker with another symbol, a projection on the axes, or a size above the point size limit of the GPU is drawn as a glyph. *auto* is currently the same as *disc*.",
+          "dflt": "glyph",
+          "editType": "plot",
+          "valType": "enumerated",
+          "values": [
+            "glyph",
+            "disc",
+            "auto"
+          ]
+        },
         "role": "object",
         "uirevision": {
           "description": "Controls persistence of user-driven changes in camera attributes. Defaults to `layout.uirevision`.",
@@ -63992,6 +64035,57 @@
         "showLegend",
         "scatter-like"
       ],
+      "layoutAttributes": {
+        "lod": {
+          "budget": {
+            "description": "Sets the largest number of points in a preview. The stride k is the smallest power of two, from 2 to `maxstride`, that brings the visible points within this number.",
+            "dflt": 2500000,
+            "editType": "none",
+            "min": 1,
+            "valType": "number"
+          },
+          "edits": {
+            "description": "Determines the picture during an edit of a fully drawn plot that keeps the axis ranges, the plot area and the size. *hold* keeps the previous full picture until the new full picture is ready. *preview* shows a preview first, as a pan does. Use *preview* for edits in quick succession, for example from a slider.",
+            "dflt": "hold",
+            "editType": "none",
+            "valType": "enumerated",
+            "values": [
+              "hold",
+              "preview"
+            ]
+          },
+          "editType": "none",
+          "maxstride": {
+            "description": "Sets the largest stride of a preview.",
+            "dflt": 64,
+            "editType": "none",
+            "min": 2,
+            "valType": "integer"
+          },
+          "minpoints": {
+            "description": "Sets the number of visible scattergl points from which a draw shows a preview first. A preview draws every k-th point of every trace. The full picture follows when no draw request came for `settle` milliseconds. 0 turns the preview off. Applies to a graph where the scattergl markers of one subplot are the only WebGL traces. The graph emits `plotly_lod` when the state changes.",
+            "dflt": 0,
+            "editType": "none",
+            "min": 0,
+            "valType": "number"
+          },
+          "role": "object",
+          "settle": {
+            "description": "Sets the time in milliseconds between the last draw request and the full picture.",
+            "dflt": 150,
+            "editType": "none",
+            "min": 0,
+            "valType": "number"
+          },
+          "slice": {
+            "description": "Sets the number of points in one part of the full picture. The plot draws the next part when the GPU finished the part before. Thus a draw request between two parts does not wait for the full picture. 0 draws the full picture in one part.",
+            "dflt": 5000000,
+            "editType": "none",
+            "min": 0,
+            "valType": "number"
+          }
+        }
+      },
       "meta": {
         "description": "The data visualized as scatter point or lines is set in `x` and `y` using the WebGL plotting engine. Bubble charts are achieved by setting `marker.size` and/or `marker.color` to a numerical arrays.",
         "hrName": "scatter_gl"
