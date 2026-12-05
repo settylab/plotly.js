@@ -1752,9 +1752,10 @@ describe('Test gl3d pick pass:', function() {
         .then(done, done.fail);
     });
 
-    it('@gl gives no hover for a trace before the frame that draws it', function(done) {
-        // A pointer that rests on a scene sends an event when the canvas appears, before the first frame with the trace.
-        // The pick pass on demand must find nothing then, as the pick pass in the frame did.
+    it('@gl gives no hover for a pointer event right after the first frame of a scene', function(done) {
+        // A pointer that rests on a scene sends an event when the canvas appears, right after the first frame.
+        // The pick pass in the frame was read back 1 ms later, so that event found nothing, and the pointer got no label
+        // until it moved. The pick pass on demand must answer the same way.
         const labels = () => document.querySelectorAll('g.hovertext').length;
         Plotly.newPlot(gd, Lib.extendDeep({}, mesh3dcoloringMock))
             .then(() => {
@@ -1762,7 +1763,7 @@ describe('Test gl3d pick pass:', function() {
             })
             .then(frame)
             .then(() => {
-                expect(labels()).toBe(0, 'no label for a mesh that no frame drew');
+                expect(labels()).toBe(0, 'no label for the event right after the first frame');
             })
             .then(delay(300))
             .then(() => {
