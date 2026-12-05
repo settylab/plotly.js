@@ -7448,6 +7448,11 @@ export interface ScatterData {
 
 export interface Scatter3dData {
     /**
+     * If *true*, the markers of this trace are drawn last, on top of everything else in the scene, without depth testing, in trace order. Use it for a highlight that must never be hidden by other points. The markers stay pickable.
+     * @default false
+     */
+    alwaysontop?: boolean;
+    /**
      * Determines whether or not gaps (i.e. {nan} or missing values) in the provided data arrays are connected.
      * @default false
      */

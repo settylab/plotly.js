@@ -9,6 +9,7 @@ var createGraphDiv = require('../assets/create_graph_div');
 var destroyGraphDiv = require('../assets/destroy_graph_div');
 
 var delay = require('../assets/delay');
+var mouseEvent = require('../assets/mouse_event');
 
 function countCanvases() {
     return d3SelectAll('canvas').size();
@@ -75,6 +76,11 @@ describe('Scatter3D defaults', function() {
         expect(out.line.color).toBe(defaultColor);
         expect(out.marker.color).toBe(color);
         expect(out.marker.line.color).toBe(Color.defaultLine);
+    });
+
+    it('should default alwaysontop to false', function() {
+        expect(_supply(Lib.extendFlat({}, base)).alwaysontop).toBe(false);
+        expect(_supply(Lib.extendFlat({ alwaysontop: true }, base)).alwaysontop).toBe(true);
     });
 
     it('should inherit layout.calendar', function() {
@@ -538,6 +544,152 @@ describe('Test scatter3d interactions:', function() {
                     expect(status().mode).toBe('D');
                     expect(modes).toContain('D');
                     expectNear(centre(), [192, 64, 128]);
+                })
+                .then(done, done.fail);
+        });
+    });
+
+    describe('alwaysontop', function() {
+        const W = 300;
+        const H = 300;
+
+        // 3000 translucent red markers around the origin and one opaque black marker behind most of them
+        function traces(top, onlyMarker) {
+            const x = [];
+            const y = [];
+            const z = [];
+            let seed = 7;
+            const rnd = () => {
+                seed = (seed * 16807) % 2147483647;
+                return seed / 2147483647 - 0.5;
+            };
+            for (let i = 0; i < 3000; i++) {
+                x.push(rnd() * 1.6);
+                y.push(rnd() * 1.6);
+                z.push(rnd() * 1.6);
+            }
+            const cloud = {
+                type: 'scatter3d',
+                mode: 'markers',
+                x: x,
+                y: y,
+                z: z,
+                hoverinfo: 'skip',
+                marker: { size: 8, color: 'rgb(220,40,40)', opacity: 0.6, line: { width: 0 } }
+            };
+            const focus = {
+                type: 'scatter3d',
+                mode: 'markers',
+                x: [0],
+                y: [0],
+                z: [-0.3],
+                alwaysontop: top,
+                marker: { size: 30, color: 'black', line: { width: 0 } }
+            };
+            return onlyMarker ? [focus] : [cloud, focus];
+        }
+
+        function plot(data, oit) {
+            return Plotly.react(gd, data, {
+                width: W,
+                height: H,
+                margin: { l: 0, r: 0, t: 0, b: 0 },
+                paper_bgcolor: 'white',
+                showlegend: false,
+                uirevision: Math.random(),
+                scene: {
+                    oit: oit,
+                    bgcolor: 'white',
+                    xaxis: { range: [-1, 1], visible: false },
+                    yaxis: { range: [-1, 1], visible: false },
+                    zaxis: { range: [-1, 1], visible: false },
+                    aspectmode: 'cube',
+                    camera: {
+                        eye: { x: 0, y: 0, z: 2.5 },
+                        up: { x: 0, y: 1, z: 0 },
+                        projection: { type: 'orthographic' }
+                    }
+                }
+            }).then(delay(400));
+        }
+
+        function pixels() {
+            const glplot = gd._fullLayout.scene._scene.glplot;
+            const gl = glplot.gl;
+            glplot.redraw();
+            const px = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+            gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return { w: gl.drawingBufferWidth, h: gl.drawingBufferHeight, px: px };
+        }
+
+        const isBlack = (p, i) => p.px[4 * i] === 0 && p.px[4 * i + 1] === 0 && p.px[4 * i + 2] === 0;
+
+        ['off', 'auto'].forEach(function(oit) {
+            it('@gl draws the marker on top of the translucent cloud with scene.oit ' + oit, function(done) {
+                let without;
+                let footprint;
+                plot(traces(false), oit)
+                    .then(function() {
+                        without = pixels();
+                        return plot(traces(false, true), oit);
+                    })
+                    .then(function() {
+                        const p = pixels();
+                        footprint = [];
+                        for (let i = 0; i < p.w * p.h; i++) footprint.push(isBlack(p, i));
+                        const covered = footprint.filter(Boolean).length;
+                        expect(covered).toBeGreaterThan(400);
+                        const hidden = footprint.filter((f, i) => f && !isBlack(without, i)).length;
+                        expect(hidden).toBeGreaterThan(covered * 0.5);
+                        return plot(traces(true), oit);
+                    })
+                    .then(function() {
+                        const withTop = pixels();
+                        const notBlack = footprint.filter((f, i) => f && !isBlack(withTop, i)).length;
+                        expect(notBlack).toBe(0, 'every pixel of the marker shows its own color');
+
+                        // outside the marker, dilated by 2 px for the soft edge, nothing changes
+                        let changed = 0;
+                        for (let i = 0; i < withTop.w * withTop.h; i++) {
+                            const cx = i % withTop.w;
+                            const cy = (i / withTop.w) | 0;
+                            let near = false;
+                            for (let dy = -2; dy <= 2 && !near; dy++) {
+                                for (let dx = -2; dx <= 2; dx++) {
+                                    if (footprint[(cy + dy) * withTop.w + cx + dx]) {
+                                        near = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (near) continue;
+                            for (let c = 0; c < 3; c++) {
+                                if (withTop.px[4 * i + c] !== without.px[4 * i + c]) {
+                                    changed++;
+                                    break;
+                                }
+                            }
+                        }
+                        expect(changed).toBe(0, 'pixels outside the marker are unchanged');
+                    })
+                    .then(done, done.fail);
+            });
+        });
+
+        it('@gl a marker with alwaysontop stays pickable', function(done) {
+            const hovered = [];
+            plot(traces(true, true), 'off')
+                .then(function() {
+                    gd.on('plotly_hover', (e) => hovered.push(e.points[0].curveNumber));
+                })
+                .then(delay(20))
+                .then(function() {
+                    mouseEvent('mouseover', 0, 0);
+                    mouseEvent('mouseover', W / 2, H / 2);
+                })
+                .then(delay(100))
+                .then(function() {
+                    expect(hovered.length).toBeGreaterThan(0);
                 })
                 .then(done, done.fail);
         });

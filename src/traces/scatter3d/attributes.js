@@ -172,6 +172,18 @@ var attrs = (module.exports = overrideAll(
 
         opacity: baseAttrs.opacity,
 
+        alwaysontop: {
+            valType: 'boolean',
+            dflt: false,
+            editType: 'calc',
+            description: [
+                'If *true*, the markers of this trace are drawn last, on top of everything else',
+                'in the scene, without depth testing, in trace order.',
+                'Use it for a highlight that must never be hidden by other points.',
+                'The markers stay pickable.'
+            ].join(' ')
+        },
+
         hoverinfo: extendFlat({}, baseAttrs.hoverinfo)
     },
     'calc',
