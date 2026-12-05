@@ -764,8 +764,11 @@ describe('scattergl layout.lod', () => {
                 return f.available;
             }
         };
+        // 'hollow': an object with the constants and no functions, as virtual-webgl gives for this extension
+        const hollow = { QUERY_RESULT_AVAILABLE_EXT: 1, TIME_ELAPSED_EXT: 2, createQueryEXT: undefined };
         gl.getExtension = (name) => {
-            return name === 'EXT_disjoint_timer_query' ? (missing ? null : f) : orig.call(gl, name);
+            if (name !== 'EXT_disjoint_timer_query') return orig.call(gl, name);
+            return missing === 'hollow' ? hollow : missing ? null : f;
         };
         f.restore = () => {
             gl.getExtension = orig;
@@ -840,6 +843,28 @@ describe('scattergl layout.lod', () => {
             })
             .then(() => {
                 // five parts, a wait after each but the last
+                expect(reads).toBe(4);
+                expect(canvas().style.visibility).toBe('');
+                gl.readPixels = rp;
+            })
+            .then(done, done.fail);
+    });
+
+    it('@gl waits with readPixels when the timer query extension has no functions', (done) => {
+        let gl, rp;
+        let reads = 0;
+        plot(data(), layout(PARTS))
+            .then(() => {
+                fakeTimer('hollow');
+                gl = glOf();
+                rp = gl.readPixels;
+                gl.readPixels = function (x, y, w, h) {
+                    if (w === 1 && h === 1) reads++;
+                    return rp.apply(gl, arguments);
+                };
+                return when('full');
+            })
+            .then(() => {
                 expect(reads).toBe(4);
                 expect(canvas().style.visibility).toBe('');
                 gl.readPixels = rp;
