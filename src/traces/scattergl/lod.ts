@@ -206,7 +206,11 @@ export function attachLod(gd: any, subplot: any, scene: any) {
 
     const newRun = (slice: number): LodRun => {
         const gl = scene.scatter2d.gl;
-        return { g: 0, off: 0, slice, gl, ext: gl.getExtension(TIMER_QUERY), query: null, asked: 0 };
+        // A context wrapper can return an object without functions for an extension that the wrapper does not
+        // know, as virtual-webgl does. Such an extension counts as missing.
+        let ext = gl.getExtension(TIMER_QUERY);
+        if (!ext || typeof ext.createQueryEXT !== 'function' || typeof ext.getQueryObjectEXT !== 'function') ext = null;
+        return { g: 0, off: 0, slice, gl, ext, query: null, asked: 0 };
     };
 
     /** Draw one part of the full picture. Draw the next part when the GPU finished this part. */
