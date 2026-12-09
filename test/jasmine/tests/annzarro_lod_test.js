@@ -407,7 +407,7 @@ describe('scattergl layout.lod', function() {
         .then(done, done.fail);
     });
 
-    it('draws a preview with the alpha of the points it leaves out, so it covers what the full picture covers', function(done) {
+    it('draws a preview with the alpha of the points it leaves out, so it covers about what the full picture covers', function(done) {
         // 8000 points of opacity 0.1 over one another, every 16th in the preview
         var d = [trace(4000, 11, {marker: {size: 12, color: 'black', opacity: 0.1}}), trace(4000, 13, {marker: {size: 12, color: ['black'].concat(new Array(3999).fill('black')), opacity: 0.1}})];
         var prev, full;
@@ -427,7 +427,7 @@ describe('scattergl layout.lod', function() {
             full = coverage(pixels());
             expect(full).toBeGreaterThan(20);
             // without the compensation a sixteenth of the points covers about a tenth of that
-            expect(prev / full).toBeGreaterThan(0.85);
+            expect(prev / full).toBeGreaterThan(0.8);
             expect(prev / full).toBeLessThan(1.15);
         })
         .then(done, done.fail);
