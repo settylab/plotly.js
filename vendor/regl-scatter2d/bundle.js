@@ -427,15 +427,20 @@ Scatter.prototype._lodDraw = function (items) {
 // all groups share (as long as the longest draw needs, kept until k or that length changes). A group in
 // pieces (its {x, y} positions lie in several GPU segments) is drawn piece by piece: a piece starts at its
 // first point whose index in the group is a multiple of k, by moving where its attributes are read from.
-Scatter.prototype.drawStride = function (k, skip) {
-  var groups = this.groups, maxCount = 0, items = [], i, j, g, p, first, count;
+// `alphas` (optional, by group index): the alpha a point of the group is drawn with (colour alpha times opacity). A group
+// that has one is drawn with the alpha of k points laid over each other, 1 - (1 - a) ** k, as the opacity uniform times
+// (that / a), so a preview of every k-th point covers what the full picture does (AnnZarro automatic opacity).
+Scatter.prototype.drawStride = function (k, skip, alphas) {
+  var groups = this.groups, maxCount = 0, items = [], i, j, g, p, first, count, a, over;
   for (i = 0; i < groups.length; i++) {
     g = groups[i];
     if (!g || skip && skip[i] || !(g.count && g.opacity)) continue;
+    a = alphas && alphas[i];
+    over = a > 0 && a < 1 ? { opacity: g.opacity * (1 - Math.pow(1 - a, k)) / a } : null;
     if (!g.pieces) {
       count = Math.ceil(g.count / k);
       if (count > maxCount) maxCount = count;
-      items.push({ group: g, over: { count: count, offset: 0 } });
+      items.push({ group: g, over: extend({ count: count, offset: 0 }, over) });
       continue;
     }
     for (j = 0; j < g.pieces.length; j++) {
@@ -444,13 +449,13 @@ Scatter.prototype.drawStride = function (k, skip) {
       if (first >= p.count) continue;
       count = Math.ceil((p.count - first) / k);
       if (count > maxCount) maxCount = count;
-      items.push({ group: g, over: {
+      items.push({ group: g, over: extend({
         count: count,
         offset: 0,
         at: p.at + first,
         xAttr: { buffer: p.xAttr.buffer, offset: p.xAttr.offset + 4 * first, stride: 4 },
         yAttr: { buffer: p.yAttr.buffer, offset: p.yAttr.offset + 4 * first, stride: 4 }
-      } });
+      }, over) });
     }
   }
   if (!items.length) return this;

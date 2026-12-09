@@ -52,6 +52,27 @@ module.exports = function attachLod(gd, subplot, scene) {
         return k;
     }
 
+    // The alpha a point of each trace is drawn with (colour alpha times opacity), for a preview of every k-th point to
+    // draw it as 1 - (1 - a) ** k (regl-scatter2d drawStride). Read from the first point's colour: a trace whose points
+    // have different alphas, or an opacity per point, is compensated by the first one, or not at all (no entry).
+    function alphasOf() {
+        var out = [];
+        for(var i = 0; i < scene.count; i++) {
+            var m = scene.markerOptions[i];
+            if(!m || typeof m.opacity !== 'number') continue;
+            var c = m.colors && m.colors[0] || m.color;
+            var a = c && c.length > 3 ? c[3] : 1;
+            if(m.colors) {
+                // converted colours are 0 to 1, a single colour is uint8
+                if(a > 1) a /= 255;
+            } else if(c && c.length > 3) {
+                a /= 255;
+            }
+            if(a > 0) out[i] = m.opacity * a;
+        }
+        return out;
+    }
+
     // the visible points of the scene when it can be drawn in a preview, else 0
     function points(opts) {
         var fullLayout = gd._fullLayout;
@@ -307,7 +328,7 @@ module.exports = function attachLod(gd, subplot, scene) {
             set('off', 0, n, reason);
             return;
         }
-        scene.scatter2d.drawStride(k, scene.hidden);
+        scene.scatter2d.drawStride(k, scene.hidden, alphasOf());
         scene.dirty = false;
         set('preview', k, n, reason);
         timer = setTimeout(refine, opts.settle);

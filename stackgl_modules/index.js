@@ -22734,6 +22734,7 @@ function oitFragSrc(o) {
     s += 'varying vec4 interpColor;\nvarying vec3 dataCoordinate;\n'
   }
   s += 'uniform vec2 oitMap;\nuniform vec2 oitInvSize;\nuniform float oitGroup;\n'
+  if(o.pass > 0) s += 'uniform float oitLod;\n'   // AnnZarro: the stride of a preview; the optical depth of each disc is multiplied by it
   if(o.pass > 0 && o.anchored) s += 'uniform sampler2D oitAnchor;\n'
   if(o.pass === 2) {
     for(i = 0; i < T; ++i) s += 'uniform sampler2D oitTau' + i + ';\n'
@@ -22785,7 +22786,7 @@ function oitFragSrc(o) {
     return s
   }
   s += '  float a = min(araw, 0.99609375);\n'
-  s += '  float tau = -log(1.0 - a);\n'
+  s += '  float tau = -log(1.0 - a) * oitLod;\n'
   s += '  float x = oitX(f);\n'
   s += '  float k = min(floor(x), ' + f1(K - 2) + ');\n'
   s += '  float fr = x - k;\n'
@@ -23760,6 +23761,8 @@ function drawDisc(points, camera, pixelRatio, pick, hard, oitShader, oit) {
   var uniforms = shader.uniforms
   shader.bind()
   if(oit) setOITUniforms(shader, oit)
+  // AnnZarro: a preview draws every lodStride-th disc, each with the optical depth of lodStride discs, so the coverage of the full picture is kept
+  if(oit && !pick && points.lodStride > 1) shader.uniforms.oitLod = points.lodStride
   uniforms.model      = camera.model      || IDENTITY
   uniforms.view       = camera.view       || IDENTITY
   uniforms.projection = camera.projection || IDENTITY
@@ -23922,6 +23925,7 @@ function setOITUniforms(shader, oit) {
   u.oitMap = oit.map
   u.oitInvSize = oit.invSize
   u.oitGroup = oit.group
+  u.oitLod = 1
   if(oit.pass > 0 && oit.anchored) u.oitAnchor = oit.anchorUnit
   if(oit.pass === 2) {
     for(var i = 0; i < oit.K / 4; ++i) u['oitTau' + i] = oit.tauUnit + i

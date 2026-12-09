@@ -407,6 +407,32 @@ describe('scattergl layout.lod', function() {
         .then(done, done.fail);
     });
 
+    it('draws a preview with the alpha of the points it leaves out, so it covers what the full picture covers', function(done) {
+        // 8000 points of opacity 0.1 over one another, every 16th in the preview
+        var d = [trace(4000, 11, {marker: {size: 12, color: 'black', opacity: 0.1}}), trace(4000, 13, {marker: {size: 12, color: ['black'].concat(new Array(3999).fill('black')), opacity: 0.1}})];
+        var prev, full;
+        function coverage(px) {
+            var sum = 0;
+            for(var i = 3; i < px.length; i += 4) sum += px[i];
+            return sum / (px.length / 4);
+        }
+        plot(d, layout({minpoints: 1000, budget: 500, maxstride: 64, settle: 30}))
+        .then(function() {
+            expect(scene().lod.state).toBe('preview');
+            expect(scene().lod.stride).toBe(16);
+            prev = coverage(pixels());
+            return when('full');
+        })
+        .then(function() {
+            full = coverage(pixels());
+            expect(full).toBeGreaterThan(20);
+            // without the compensation a sixteenth of the points covers about a tenth of that
+            expect(prev / full).toBeGreaterThan(0.85);
+            expect(prev / full).toBeLessThan(1.15);
+        })
+        .then(done, done.fail);
+    });
+
     it('restarts the wait with each draw request and settles once; a drag gives reason range', function(done) {
         function drag(i) {
             scene().update({range: [0.01 * i, 0.01 * i, 0.5, 0.5]});
@@ -996,6 +1022,32 @@ describe('gl-scatter3d strided discs', function() {
             expect(log.elements.length).toBe(0);
             expect(log.arrays).toEqual(plain);
             log.restore();
+        })
+        .then(done, done.fail);
+    });
+
+    it('gives a thinned OIT frame the optical depth of the discs it leaves out', function(done) {
+        var objs, full, thin;
+        function coverage(px) {
+            var sum = 0;
+            for(var i = 3; i < px.length; i += 4) sum += px[i];
+            return sum / (px.length / 4);
+        }
+        Plotly.newPlot(gd, [trace3d(6000, 1, {marker: {size: 6, color: 'black', opacity: 0.1, line: {width: 0}}})],
+            {width: 400, height: 300, scene: {bgcolor: '#ffffff'}})
+        .then(function() {
+            objs = glplot().objects;
+            objs.forEach(function(o) { o.discA2C = false; });
+            frame();
+            full = coverage(pixels());
+            objs.forEach(function(o) { o.lodStride = 8; });
+            frame();
+            thin = coverage(pixels());
+            objs.forEach(function(o) { o.lodStride = 0; });
+            expect(full).toBeGreaterThan(5);
+            // an eighth of the discs at an eighth of the optical depth each would be 8 times lighter than the full frame
+            expect(thin / full).toBeGreaterThan(0.85);
+            expect(thin / full).toBeLessThan(1.15);
         })
         .then(done, done.fail);
     });
