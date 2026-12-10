@@ -51,6 +51,13 @@ function handleGl3dDefaults(sceneLayoutIn, sceneLayoutOut, coerce, opts) {
      */
 
     var bgcolor = coerce('bgcolor');
+    coerce('oit');
+    // A scene without `lod` gets no `lod` container.
+    if(Lib.isPlainObject(sceneLayoutIn.lod) && coerce('lod.minpoints')) {
+        coerce('lod.budget');
+        coerce('lod.maxstride');
+        coerce('lod.settle');
+    }
     var bgColorCombined = Color.combine(bgcolor, opts.paper_bgcolor);
 
     var cameraKeys = ['up', 'center', 'eye'];
@@ -62,6 +69,8 @@ function handleGl3dDefaults(sceneLayoutIn, sceneLayoutOut, coerce, opts) {
     }
 
     coerce('camera.projection.type');
+    coerce('markerrender');
+    coerce('datascale');
 
     /*
      * coerce to positive number (min 0) but also do not accept 0 (>0 not >=0)

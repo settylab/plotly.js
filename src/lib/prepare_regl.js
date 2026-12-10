@@ -15,10 +15,13 @@ var createRegl = require('@plotly/regl');
  *
  * @param {DOM node or object} gd : graph div object
  * @param {array} extensions : list of extension to pass to createRegl
+ * @param {object} reglPrecompiled : precompiled regl code for strict bundles
+ * @param {boolean} needsFocusLayer : if true, also create the regl instance of the focus layer.
+ *   A graph with parcoords always gets that instance.
  *
  * @return {boolean} true if all createRegl calls succeeded, false otherwise
  */
-module.exports = function prepareRegl(gd, extensions, reglPrecompiled) {
+module.exports = function prepareRegl(gd, extensions, reglPrecompiled, needsFocusLayer) {
     var fullLayout = gd._fullLayout;
     var success = true;
 
@@ -29,6 +32,8 @@ module.exports = function prepareRegl(gd, extensions, reglPrecompiled) {
         }
         // only parcoords needs pick layer
         if(d.pick && !fullLayout._has('parcoords')) return;
+        // Browsers limit the WebGL contexts of a page, so the focus layer gets a context only on request
+        if (d.key === 'focusLayer' && !needsFocusLayer && !fullLayout._has('parcoords')) return;
 
         try {
             d.regl = createRegl({

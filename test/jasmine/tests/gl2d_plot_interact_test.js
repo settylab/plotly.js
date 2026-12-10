@@ -230,6 +230,18 @@ describe('Test gl plot side effects', function() {
         })
         .then(function() {
             return new Promise(function(resolve, reject) {
+                gd.once('plotly_webglcontextlost', reject);
+                setTimeout(resolve, 10);
+                _trigger('focus');
+            });
+        })
+        .then(function(eventData) {
+            // The focus canvas gets its WebGL context and its listener with the first selection
+            expect(eventData).toBeUndefined();
+            return Plotly.relayout(gd, 'dragmode', 'select');
+        })
+        .then(function() {
+            return new Promise(function(resolve, reject) {
                 gd.once('plotly_webglcontextlost', resolve);
                 setTimeout(reject, 10);
                 _trigger('focus');
@@ -330,15 +342,50 @@ describe('Test gl plot side effects', function() {
         .then(done, done.fail);
     });
 
-    it('@gl should create two WebGL contexts per graph', function(done) {
+    it('@gl should create one WebGL context per graph, and a second one when a selection is drawn', function(done) {
         var fig = Lib.extendDeep({}, require('../../image/mocks/gl2d_stacked_subplots.json'));
 
-        Plotly.newPlot(gd, fig).then(function() {
+        function countContexts() {
             var cnt = 0;
             d3Select(gd).selectAll('canvas').each(function(d) {
                 if(d.regl) cnt++;
             });
-            expect(cnt).toBe(2);
+            return cnt;
+        }
+
+        Plotly.newPlot(gd, fig).then(function() {
+            expect(countContexts()).toBe(1);
+            expect(gd._fullLayout._glcanvas.data()[0].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeUndefined();
+            return Plotly.relayout(gd, 'dragmode', 'pan');
+        })
+        .then(function() {
+            expect(countContexts()).toBe(1);
+            return Plotly.relayout(gd, 'dragmode', 'lasso');
+        })
+        .then(function() {
+            // The focus layer shows the selected points
+            expect(countContexts()).toBe(2);
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeDefined();
+            return Plotly.relayout(gd, 'dragmode', 'zoom');
+        })
+        .then(function() {
+            expect(countContexts()).toBe(2);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl should create the focus layer context for traces with selectedpoints', function(done) {
+        Plotly.newPlot(gd, [{
+            type: 'scattergl',
+            mode: 'markers',
+            y: [1, 2, 1],
+            selectedpoints: [1]
+        }])
+        .then(function() {
+            expect(gd._fullLayout._glcanvas.data()[0].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[1].regl).toBeDefined();
+            expect(gd._fullLayout._glcanvas.data()[2].regl).toBeUndefined();
         })
         .then(done, done.fail);
     });
@@ -350,7 +397,7 @@ describe('Test gl plot side effects', function() {
         }, {
             type: 'scattergl',
             y: [2, 1, 2]
-        }])
+        }], {dragmode: 'select'})
         .then(function() {
             expect(gd._fullLayout._glcanvas).toBeDefined();
             expect(gd._fullLayout._glcanvas.size()).toBe(3);
@@ -618,6 +665,62 @@ describe('Test gl2d plot interactions:', function() {
         .then(function() {
             expect(gd.layout.xaxis.range).toBeCloseToArray([-8.2, 24.2], 1);
             expect(gd.layout.yaxis.range).toBeCloseToArray([-0.12, 16.1], 1);
+        })
+        .then(done, done.fail);
+    });
+
+    it('@gl keeps axis constraints on zoom and pan without a recalc', (done) => {
+        let centerX;
+        let centerY;
+        let calcdata;
+
+        function assertScale(msg) {
+            let xa = gd._fullLayout.xaxis;
+            let ya = gd._fullLayout.yaxis;
+            // With scaleratio 2, y has two times the pixels per unit of x
+            expect(-ya._m).toBeCloseTo(2 * xa._m, 6, msg);
+            expect(gd.calcdata).toBe(calcdata, 'no recalc - ' + msg);
+        }
+
+        Plotly.newPlot(gd, [{
+            type: 'scattergl', x: [1, 15], y: [1, 15]
+        }], {
+            width: 400,
+            height: 400,
+            margin: {t: 100, b: 100, l: 100, r: 100},
+            xaxis: {range: [-8, 24]},
+            yaxis: {range: [0, 16], scaleanchor: 'x', scaleratio: 2}
+        })
+        .then(() => {
+            let bBox = gd.getBoundingClientRect();
+            centerX = bBox.left + 200;
+            centerY = bBox.top + 200;
+            calcdata = gd.calcdata;
+
+            return mouseTo([centerX, centerY], [centerX - 1, centerY - 50]);
+        })
+        .then(() => {
+            expect(gd.layout.xaxis.range).toBeCloseToArray([0, 8], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([8, 12], 3);
+            assertScale('zoom');
+
+            return Plotly.relayout(gd, 'dragmode', 'pan');
+        })
+        .then(() => {
+            return mouseTo([centerX, centerY], [centerX + 50, centerY]);
+        })
+        .then(() => {
+            expect(gd.layout.xaxis.range).toBeCloseToArray([-2, 6], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([8, 12], 3);
+            assertScale('pan');
+
+            return Plotly.relayout(gd, 'xaxis.range', [0, 4]);
+        })
+        .then(() => {
+            // The y range changes to keep the ratio, about the same center
+            expect(gd.layout.xaxis.range).toBeCloseToArray([0, 4], 3);
+            expect(gd.layout.yaxis.range).toBeCloseToArray([9, 11], 3);
+            assertScale('relayout of one axis');
         })
         .then(done, done.fail);
     });

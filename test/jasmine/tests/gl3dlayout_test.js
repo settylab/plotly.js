@@ -341,6 +341,36 @@ describe('Test Gl3d layout defaults', function() {
                 .toBe('closest', 'to default if not valid');
         });
 
+        it('should coerce oit', function() {
+            layoutIn = { scene: {} };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.oit).toBe('off', 'to off by default');
+
+            layoutIn = { scene: { oit: 'auto' } };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.oit).toBe('auto', 'to user val if valid');
+
+            layoutIn = { scene: { oit: 'sorted' } };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.oit).toBe('off', 'to off if invalid');
+        });
+
+        it('should coerce markerrender', function() {
+            layoutIn = { scene: {} };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.markerrender).toBe('glyph', 'to glyph by default');
+
+            ['auto', 'disc', 'glyph'].forEach(function(v) {
+                layoutIn = { scene: { markerrender: v } };
+                supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+                expect(layoutOut.scene.markerrender).toBe(v, 'to user val if valid');
+            });
+
+            layoutIn = { scene: { markerrender: 'sphere' } };
+            supplyLayoutDefaults(layoutIn, layoutOut, fullData);
+            expect(layoutOut.scene.markerrender).toBe('glyph', 'to glyph if invalid');
+        });
+
         it('should add data-only scenes into layoutIn', function() {
             layoutIn = {};
             fullData = [{ type: 'scatter3d', scene: 'scene' }];
