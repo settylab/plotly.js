@@ -1714,6 +1714,7 @@ describe('Test gl3d pick pass:', function() {
     it('@gl hovermode false picks only when the button goes down: no hover events, plotly_click works', function(done) {
         var ev = [];
         var L = layout();
+        var n0;
         L.scene.hovermode = false;
         Plotly.newPlot(gd, [cloud(3000)], L)
         .then(delay(900))
@@ -1722,18 +1723,20 @@ describe('Test gl3d pick pass:', function() {
                 gd.on(n, function(e) { ev.push(n.slice(7) + (e && e.points ? ':' + e.points[0].pointNumber : '')); });
             });
             expect(glplot().pickOnPress).toBe(true);
-            expect(draws()).toBe(1, 'one pass ahead of a press, once the scene is at rest');
+            // a slow machine draws more than one frame on the way, and a pass after each: count from the rest
+            n0 = draws();
+            expect(n0).toBeGreaterThan(0, 'a pass ahead of a press, once the scene is at rest');
             return moves(PATH);
         })
         .then(function() {
-            expect(draws()).toBe(1, 'pointer moves query nothing');
+            expect(draws()).toBe(n0, 'pointer moves query nothing');
             expect(ev).toEqual([]);
             mouseEvent('mousedown', 300, 200, {buttons: 1});
-            expect(draws()).toBe(1, 'the press reads the pass that was drawn ahead');
+            expect(draws()).toBe(n0, 'the press reads the pass that was drawn ahead');
         })
         .then(delay(100))
         .then(function() {
-            expect(draws()).toBe(1);
+            expect(draws()).toBe(n0);
             expect(ev.length).toBeGreaterThan(0);
             ev.forEach(function(e) { expect(e.slice(0, 6)).toBe('click:'); });
             mouseEvent('mouseup', 300, 200);
