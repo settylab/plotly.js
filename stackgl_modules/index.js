@@ -12458,6 +12458,12 @@ proto.draw = function(params) {
     else if ((B < 0) && (C < 0)) { alignTo(i2); return; }
   }
 
+  var screenLen = [0, 0, 0]
+  for(var i=0; i<3; ++i) {
+    screenLen[i] = axisScreenLength(model, view, projection, bounds, i, gl.drawingBufferWidth, gl.drawingBufferHeight)
+  }
+  this.lastScreenLength = screenLen
+
   for(var i=0; i<3; ++i) {
 
     var minor      = lineOffset[i].primalMinor
@@ -12474,8 +12480,8 @@ proto.draw = function(params) {
     var axis = [0,0,0]
     axis[i] = 1
 
-    //Draw tick text
-    if(this.tickEnable[i]) {
+    //Draw tick text (not on an axis that points at the camera: its ticks are on top of each other)
+    if(this.tickEnable[i] && screenLen[i] >= MIN_AXIS_PX) {
 
       if(this.tickAngle[i] === -3600) {
         this.tickAngle[i] = 0
@@ -12492,6 +12498,18 @@ proto.draw = function(params) {
 
       alignDir = [0,0,0]
       solveTickAlignments(i, minor, major)
+      // the text runs along the projection of alignDir: a short one has no direction, the other candidate is used, else the text stays horizontal
+      var k1 = (i + 1) % 3
+      var k2 = (i + 2) % 3
+      var chosen = alignDir[k1] ? k1 : k2
+      if(screenLen[chosen] < MIN_AXIS_PX) {
+        var other = chosen === k1 ? k2 : k1
+        if(screenLen[other] >= MIN_AXIS_PX) {
+          alignTo(other)
+        } else {
+          alignOpt[2] = 0
+        }
+      }
 
       //Add tick padding
       for(var j=0; j<3; ++j) {
@@ -12515,7 +12533,7 @@ proto.draw = function(params) {
 
       enableAlign = 0
       alignDir = [0,0,0]
-      if(this.labels[i].length > 4) { // for large label axis enable alignDir to axis
+      if(this.labels[i].length > 4 && screenLen[i] >= MIN_AXIS_PX) { // for large label axis enable alignDir to axis
         alignTo(i)
         enableAlign = 1
       }
@@ -12554,6 +12572,31 @@ proto.dispose = function() {
   this._text = null
   this._background = null
   this.gl = null
+}
+
+// AnnZarro: the length on screen (px) of the axis i of the cube. The text of an axis that points at the camera must not be oriented from its
+// projected direction (~0 px: atan2 of float noise, so the title and the neighbours' tick labels spin as the camera or its centre moves).
+var MIN_AXIS_PX = 24
+
+function mulPoint(m, v) {
+  var out = [0, 0, 0, 0]
+  for(var r = 0; r < 4; ++r) {
+    out[r] = m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3]
+  }
+  return out
+}
+
+function axisScreenLength(model, view, projection, bounds, i, width, height) {
+  var a = [bounds[0][0], bounds[0][1], bounds[0][2], 1]
+  var b = a.slice()
+  b[i] = bounds[1][i]
+  var pa = mulPoint(projection, mulPoint(view, mulPoint(model, a)))
+  var pb = mulPoint(projection, mulPoint(view, mulPoint(model, b)))
+  var wa = Math.max(pa[3], 0.0001)
+  var wb = Math.max(pb[3], 0.0001)
+  var dx = (pb[0] / wb - pa[0] / wa) * width / 2
+  var dy = (pb[1] / wb - pa[1] / wa) * height / 2
+  return Math.sqrt(dx * dx + dy * dy)
 }
 
 function createAxes(gl, options) {
